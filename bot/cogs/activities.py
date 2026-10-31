@@ -801,9 +801,9 @@ class ActivityCog(commands.Cog):
 
     @app_commands.command(
         name="actividad_silver",
-    @app_commands.autocomplete(activity_id=_autocomplete_activity)
         description="Registra un ingreso o gasto real de la actividad finalizada.",
     )
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     @app_commands.choices(
         tipo=[
