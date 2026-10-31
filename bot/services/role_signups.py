@@ -1,6 +1,6 @@
 from sqlalchemy import func, select
 
-from bot.models import Activity, ActivityRoleSlot, Enrollment, GameRole, GuildMember
+from bot.models import Activity, ActivityRoleSlot, Attendance, Enrollment, GameRole, GuildMember
 from bot.services.common import ServiceBase, _normalized_name, _snapshot
 
 
@@ -47,9 +47,7 @@ class RoleSignupOperations(ServiceBase):
                 .join(Activity, ActivityRoleSlot.activity_id == Activity.id)
                 .where(
                     ActivityRoleSlot.game_role_id == role.id,
-                    Activity.status.in_(
-                        ("draft", "open", "closed", "preparation", "in_progress")
-                    ),
+                    Activity.status.in_(("open", "closed")),
                 )
                 .limit(1)
             )
@@ -217,15 +215,32 @@ class RoleSignupOperations(ServiceBase):
             )
             if slot is None:
                 raise ValueError("Ese rol ya no está disponible para esta actividad.")
+
             existing = await session.scalar(
                 select(Enrollment).where(
                     Enrollment.activity_id == activity_id,
                     Enrollment.guild_member_id == member.id,
-                    Enrollment.status.in_(("confirmed", "waitlisted")),
                 )
             )
-            if existing is not None:
-                raise ValueError("Ya estás inscrito en esta actividad.")
+            if existing is not None and existing.status in ("confirmed", "waitlisted"):
+                if existing.role_slot_id == role_slot_id:
+                    raise ValueError("Ya elegiste ese rol.")
+                attended = await session.scalar(
+                    select(Attendance.id).where(
+                        Attendance.enrollment_id == existing.id
+                    )
+                )
+                if attended is not None:
+                    raise ValueError("No puedes cambiar de rol después de registrar asistencia.")
+            elif existing is not None:
+                attended = await session.scalar(
+                    select(Attendance.id).where(
+                        Attendance.enrollment_id == existing.id
+                    )
+                )
+                if attended is not None:
+                    raise ValueError("No puedes volver a inscribirte después de registrar asistencia.")
+
             occupied = await session.scalar(
                 select(func.count(Enrollment.id)).where(
                     Enrollment.role_slot_id == slot.id,
@@ -234,24 +249,49 @@ class RoleSignupOperations(ServiceBase):
             )
             if occupied >= slot.capacity:
                 raise ValueError("Ese rol ya está completo.")
-            enrollment = Enrollment(
-                activity_id=activity_id,
-                guild_member_id=member.id,
-                role_slot_id=slot.id,
-                status="confirmed",
-                queue_position=None,
-            )
-            session.add(enrollment)
+
             activity = await session.get(Activity, activity_id)
-            activity.confirmed_count += 1
+            previous_status = existing.status if existing is not None else None
+            previous_slot_id = existing.role_slot_id if existing is not None else None
+            if existing is None:
+                enrollment = Enrollment(
+                    activity_id=activity_id,
+                    guild_member_id=member.id,
+                    role_slot_id=slot.id,
+                    status="confirmed",
+                    queue_position=None,
+                )
+                session.add(enrollment)
+                activity.confirmed_count += 1
+                action = "enrollment.created"
+            else:
+                enrollment = existing
+                enrollment.role_slot_id = slot.id
+                enrollment.status = "confirmed"
+                enrollment.queue_position = None
+                if previous_status != "confirmed":
+                    activity.confirmed_count += 1
+                if previous_status == "waitlisted":
+                    await self._renumber_waitlist(session, activity_id)
+                action = (
+                    "enrollment.role_changed"
+                    if previous_status == "confirmed"
+                    else "enrollment.reactivated"
+                )
+
             await session.flush()
             await self._audit(
                 session,
                 guild_id=guild_id,
                 actor_id=member.id,
-                action="enrollment.created",
+                action=action,
                 entity_type="enrollment",
                 entity_id=enrollment.id,
+                before=(
+                    _snapshot(status=previous_status, role_slot_id=previous_slot_id)
+                    if existing is not None
+                    else None
+                ),
                 after=_snapshot(
                     status="confirmed", role_slot_id=slot.id, role=slot.game_role_id
                 ),
