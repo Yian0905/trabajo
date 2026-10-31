@@ -568,7 +568,7 @@ class ActivityCog(commands.Cog):
             ephemeral=True,
         )
 
-        async def _apply_activity_state(
+    async def _apply_activity_state(
         self, interaction: discord.Interaction, activity_id: int, new_state: str,
         reason: str = "",
     ) -> None:
@@ -642,7 +642,7 @@ class ActivityCog(commands.Cog):
     ) -> None:
         await self._apply_activity_state(interaction, activity_id, "archived")
 
-@app_commands.command(name="cancelar_inscripcion", description="Cancela tu inscripción.")
+    @app_commands.command(name="cancelar_inscripcion", description="Cancela tu inscripción.")
     @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     async def cancel_enrollment(
