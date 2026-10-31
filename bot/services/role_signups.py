@@ -1,6 +1,15 @@
 from sqlalchemy import func, select
 
-from bot.models import Activity, ActivityRoleSlot, Attendance, Enrollment, GameRole, GuildMember
+from bot.models import (
+    Activity,
+    ActivityComposition,
+    ActivityCompositionRole,
+    ActivityRoleSlot,
+    Attendance,
+    Enrollment,
+    GameRole,
+    GuildMember,
+)
 from bot.services.common import ServiceBase, _normalized_name, _snapshot
 
 
@@ -54,6 +63,21 @@ class RoleSignupOperations(ServiceBase):
             if in_use is not None:
                 raise ValueError(
                     "Ese rol tiene cupos en actividades. Quita esos cupos antes de eliminarlo."
+                )
+            composition_in_use = await session.scalar(
+                select(ActivityCompositionRole.id)
+                .join(
+                    ActivityComposition,
+                    ActivityCompositionRole.composition_id == ActivityComposition.id,
+                )
+                .where(
+                    ActivityCompositionRole.game_role_id == role.id,
+                )
+                .limit(1)
+            )
+            if composition_in_use is not None:
+                raise ValueError(
+                    "Ese rol se usa en una composición guardada. Elimina esa composición antes."
                 )
             role.active = False
 
