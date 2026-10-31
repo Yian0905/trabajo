@@ -1,6 +1,5 @@
 import logging
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
@@ -22,16 +21,35 @@ def _guild(interaction: discord.Interaction) -> discord.Guild:
 
 
 def _parse_datetime(value: str) -> datetime:
+    raw = value.strip()
     try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if "T" in raw:
+            parsed = datetime.fromisoformat(raw)
+        else:
+            parts = raw.split()
+            if len(parts) != 2:
+                raise ValueError
+            date_part, time_part = parts
+            if ":" not in time_part:
+                time_part = f"{time_part}:00"
+            elif len(time_part.split(":")[1]) == 1:
+                hour, minute = time_part.split(":")
+                time_part = f"{hour}:{minute}0"
+            parsed = datetime.fromisoformat(f"{date_part}T{time_part}")
     except ValueError as error:
         raise ValueError(
-            "Fecha inválida. Usa ISO 8601 con zona horaria, por ejemplo "
-            "2026-11-01T19:30:00-05:00."
+            "Inicio inválido. Usa fecha y hora UTC, por ejemplo "
+            "'2026-11-01 18' o '2026-11-01 18:30'."
         ) from error
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ValueError("La fecha debe incluir zona horaria (por ejemplo -05:00 o Z).")
-    return parsed.astimezone(timezone.utc)
+    if parsed.tzinfo is not None and parsed.utcoffset() is not None:
+        raise ValueError("Escribe la hora en UTC, sin indicar otra zona horaria.")
+    return parsed.replace(tzinfo=timezone.utc)
+
+
+def _format_utc(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def _unix_timestamp(value: datetime) -> int:
@@ -40,10 +58,69 @@ def _unix_timestamp(value: datetime) -> int:
     return int(value.timestamp())
 
 
+class ActivityRoleView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "ActivityCog",
+        activity_id: int,
+        roles: list[dict[str, object]],
+        *,
+        is_open: bool = True,
+    ) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.activity_id = activity_id
+        for index, role in enumerate(roles):
+            occupied = len(role["user_ids"])
+            capacity = int(role["capacity"])
+            button = discord.ui.Button(
+                label=f"{role['name']} {occupied}/{capacity}"[:80],
+                style=discord.ButtonStyle.primary,
+                custom_id=f"activity_role:{activity_id}:{role['slot_id']}",
+                disabled=(occupied >= capacity or not is_open),
+                row=index // 5,
+            )
+            button.callback = self._callback(int(role["slot_id"]))
+            self.add_item(button)
+
+    def _callback(self, role_slot_id: int):
+        async def callback(interaction: discord.Interaction) -> None:
+            if interaction.guild is None:
+                await interaction.response.send_message("Usa este botón dentro del servidor.", ephemeral=True)
+                return
+            await interaction.response.defer()
+            try:
+                await self.cog.service.enroll_for_game_role(
+                    guild_id=interaction.guild.id,
+                    guild_name=interaction.guild.name,
+                    actor_user_id=interaction.user.id,
+                    activity_id=self.activity_id,
+                    role_slot_id=role_slot_id,
+                )
+            except ValueError as error:
+                await interaction.followup.send(str(error), ephemeral=True)
+                return
+            activity = await self.cog.service.get_activity(interaction.guild.id, self.activity_id)
+            if activity is None:
+                await interaction.followup.send("No encontré esa actividad.", ephemeral=True)
+                return
+            roles = await self.cog.service.role_signup_overview(
+                guild_id=interaction.guild.id, activity_id=self.activity_id
+            )
+            await interaction.edit_original_response(
+                embed=await self.cog._activity_embed(interaction.guild.id, activity),
+                view=self.cog._role_view(
+                    self.activity_id, roles, is_open=activity.status == "open"
+                ),
+            )
+        return callback
+
+
 class ActivityCog(commands.Cog):
     def __init__(self, bot: BotProtocol) -> None:
         self.bot = bot
         self.service: ActivityService = bot.activity_service
+        self._views_restored = False
 
     async def _authorized(
         self,
@@ -103,26 +180,32 @@ class ActivityCog(commands.Cog):
         )
         return False
 
-    @app_commands.command(name="actividad_crear", description="Crea y publica una actividad.")
+        @app_commands.command(name="actividad_crear", description="Crea y publica una actividad.")
     @app_commands.guild_only()
     @app_commands.choices(
-        category=[
+        categoria=[
             app_commands.Choice(name="PvE", value="pve"),
             app_commands.Choice(name="PvP", value="pvp"),
-            app_commands.Choice(name="Open World", value="open_world"),
+            app_commands.Choice(name="Mundo abierto", value="open_world"),
             app_commands.Choice(name="Recolección", value="gathering"),
-        ]
+        ],
+        ubicacion=[
+            app_commands.Choice(name="Bridgewatch", value="Bridgewatch"),
+            app_commands.Choice(name="Thetford", value="Thetford"),
+            app_commands.Choice(name="Martlock", value="Martlock"),
+            app_commands.Choice(name="Caerleon", value="Caerleon"),
+            app_commands.Choice(name="Lymhurst", value="Lymhurst"),
+            app_commands.Choice(name="Fort Sterling", value="Fort Sterling"),
+        ],
     )
     async def create_activity(
         self,
         interaction: discord.Interaction,
-        category: app_commands.Choice[str],
-        title: str,
-        starts_at: str,
-        location: str,
-        capacity: app_commands.Range[int, 1, 200] | None = None,
-        description: str = "",
-        requirements: str = "",
+        categoria: app_commands.Choice[str],
+        titulo: str,
+        inicio: str,
+        ubicacion: app_commands.Choice[str],
+        descripcion: str = "",
     ) -> None:
         if not await self._deny_unless_authorized(interaction, "activity.manage"):
             return
@@ -130,66 +213,194 @@ class ActivityCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         try:
             activity = await self.service.create_activity(
-                guild_id=guild.id,
-                guild_name=guild.name,
-                actor_user_id=interaction.user.id,
-                category=category.value,
-                title=title,
-                starts_at=_parse_datetime(starts_at),
-                location=location,
-                capacity=capacity,
-                description=description,
-                requirements=requirements,
+                guild_id=guild.id, guild_name=guild.name,
+                actor_user_id=interaction.user.id, category=categoria.value,
+                title=titulo, starts_at=_parse_datetime(inicio),
+                location=ubicacion.value, capacity=None,
+                description=descripcion, requirements="",
             )
-        except ValueError as error:
+            if interaction.channel is None:
+                raise ValueError("No hay un canal donde publicar la actividad.")
+            message = await interaction.channel.send(
+                embed=await self._activity_embed(guild.id, activity),
+                view=ActivityRoleView(self, activity.id, []),
+            )
+            await self.service.set_discord_message(
+                guild_id=guild.id, guild_name=guild.name,
+                actor_user_id=interaction.user.id, activity_id=activity.id,
+                channel_id=message.channel.id, message_id=message.id,
+            )
+        except (ValueError, discord.HTTPException) as error:
+            logger.exception("No se pudo crear/publicar la actividad")
             await interaction.followup.send(str(error), ephemeral=True)
             return
+        await interaction.followup.send(
+            f"Actividad #{activity.id} publicada. Añade sus roles y cupos con "
+            "/actividad_rol_agregar.",
+            ephemeral=True,
+        )
 
+    async def _autocomplete_game_role(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        if interaction.guild is None:
+            return []
+        roles = await self.service.list_game_roles(interaction.guild.id)
+        return [
+            app_commands.Choice(name=role.name, value=role.name)
+            for role in roles if current.casefold() in role.name.casefold()
+        ][:25]
+
+    async def _activity_embed(
+        self, guild_id: int, activity: Activity
+    ) -> discord.Embed:
         embed = discord.Embed(
             title=activity.title,
             description=activity.description or "Actividad del gremio",
             color=discord.Color.blurple(),
         )
         embed.add_field(name="Categoría", value=activity.category, inline=True)
-        embed.add_field(name="Inicio", value=discord.utils.format_dt(activity.starts_at, "F"), inline=True)
+        embed.add_field(name="Inicio (UTC)", value=_format_utc(activity.starts_at), inline=True)
         embed.add_field(name="Ubicación", value=activity.location, inline=True)
-        if activity.requirements:
-            embed.add_field(name="Requisitos", value=activity.requirements, inline=False)
-        embed.add_field(
-            name="Cupos",
-            value=str(activity.capacity) if activity.capacity is not None else "Ilimitados",
-            inline=True,
+        roles = await self.service.role_signup_overview(
+            guild_id=guild_id, activity_id=activity.id
         )
-        embed.set_footer(text=f"Actividad #{activity.id} | Inscríbete con /inscribirme")
-        try:
-            if interaction.channel is None:
-                await interaction.followup.send(
-                    f"Actividad #{activity.id} creada, pero no hay un canal donde publicarla.",
-                    ephemeral=True,
+        if roles:
+            for role in roles:
+                users = role["user_ids"]
+                embed.add_field(
+                    name=f"{role['name']} · {len(users)}/{role['capacity']}",
+                    value=", ".join(f"<@{uid}>" for uid in users) or "Sin miembros",
+                    inline=False,
                 )
-                return
-            message = await interaction.channel.send(embed=embed)
-        except discord.HTTPException:
-            logger.exception("No se pudo publicar la actividad %s", activity.id)
-            await interaction.followup.send(
-                f"Actividad #{activity.id} creada, pero no pude publicarla en este canal. "
-                "Verifica los permisos del bot.",
-                ephemeral=True,
+            embed.add_field(
+                name="Miembros",
+                value=f"{sum(int(role['capacity']) for role in roles)} cupos por rol",
+                inline=True,
             )
+        else:
+            embed.add_field(
+                name="Roles requeridos",
+                value="El organizador está configurando los roles y sus cupos.",
+                inline=False,
+            )
+        embed.set_footer(text=f"Actividad #{activity.id} · Pulsa el botón de tu rol para unirte")
+        return embed
+
+    def _role_view(
+        self, activity_id: int, roles: list[dict[str, object]], *, is_open: bool = True
+    ) -> "ActivityRoleView":
+        return ActivityRoleView(self, activity_id, roles, is_open=is_open)
+
+    async def _refresh_activity_post(self, guild_id: int, activity_id: int) -> None:
+        activity = await self.service.get_activity(guild_id, activity_id)
+        if activity is None or not activity.discord_channel_id or not activity.discord_message_id:
             return
-        await self.service.set_discord_message(
-            guild_id=guild.id,
-            guild_name=guild.name,
-            actor_user_id=interaction.user.id,
-            activity_id=activity.id,
-            channel_id=message.channel.id,
-            message_id=message.id,
+        channel = self.bot.get_channel(activity.discord_channel_id)
+        if channel is None:
+            channel = await self.bot.fetch_channel(activity.discord_channel_id)
+        message = await channel.fetch_message(activity.discord_message_id)
+        roles = await self.service.role_signup_overview(
+            guild_id=guild_id, activity_id=activity.id
         )
-        await interaction.followup.send(
-            f"Actividad #{activity.id} creada y publicada.", ephemeral=True
+        await message.edit(
+            embed=await self._activity_embed(guild_id, activity),
+            view=self._role_view(activity.id, roles, is_open=activity.status == "open"),
         )
 
-    @app_commands.command(name="actividades", description="Muestra actividades recientes.")
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        if self._views_restored:
+            return
+        await self.restore_role_views()
+        self._views_restored = True
+
+    async def restore_role_views(self) -> None:
+        for guild in self.bot.guilds:
+            for activity_id, message_id in await self.service.published_role_activities(guild.id):
+                roles = await self.service.role_signup_overview(
+                    guild_id=guild.id, activity_id=activity_id
+                )
+                if roles:
+                    self.bot.add_view(self._role_view(activity_id, roles), message_id=message_id)
+
+    @app_commands.command(name="rol_juego_crear", description="Crea un rol de Albion para las actividades.")
+    @app_commands.guild_only()
+    async def create_game_role(
+        self, interaction: discord.Interaction, nombre: str
+    ) -> None:
+        if not await self._deny_unless_authorized(interaction, "activity.manage"):
+            return
+        try:
+            role = await self.service.create_game_role(
+                guild_id=_guild(interaction).id, name=nombre
+            )
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        await interaction.response.send_message(f"Rol creado: **{role.name}**.", ephemeral=True)
+
+    @app_commands.command(name="rol_juego_eliminar", description="Elimina un rol de las opciones.")
+    @app_commands.guild_only()
+    @app_commands.autocomplete(nombre=_autocomplete_game_role)
+    async def delete_game_role(self, interaction: discord.Interaction, nombre: str) -> None:
+        if not await self._deny_unless_authorized(interaction, "activity.manage"):
+            return
+        try:
+            await self.service.delete_game_role(
+                guild_id=_guild(interaction).id, role_name=nombre
+            )
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        await interaction.response.send_message(f"Rol **{nombre}** eliminado.", ephemeral=True)
+
+    @app_commands.command(name="actividad_rol_agregar", description="Añade un rol y sus cupos.")
+    @app_commands.guild_only()
+    @app_commands.autocomplete(rol=_autocomplete_game_role)
+    async def add_activity_role(
+        self, interaction: discord.Interaction, actividad_id: int, rol: str,
+        miembros: app_commands.Range[int, 1, 25],
+    ) -> None:
+        if not await self._deny_unless_authorized(interaction, "activity.manage", actividad_id):
+            return
+        guild = _guild(interaction)
+        try:
+            await self.service.add_activity_role(
+                guild_id=guild.id, activity_id=actividad_id,
+                role_name=rol, capacity=miembros,
+            )
+            await self._refresh_activity_post(guild.id, actividad_id)
+        except (ValueError, discord.HTTPException) as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"Se añadió **{rol}** con **0/{miembros}** cupos a la actividad #{actividad_id}.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="actividad_rol_quitar", description="Quita un rol de una actividad.")
+    @app_commands.guild_only()
+    @app_commands.autocomplete(rol=_autocomplete_game_role)
+    async def remove_activity_role(
+        self, interaction: discord.Interaction, actividad_id: int, rol: str
+    ) -> None:
+        if not await self._deny_unless_authorized(interaction, "activity.manage", actividad_id):
+            return
+        guild = _guild(interaction)
+        try:
+            await self.service.remove_activity_role(
+                guild_id=guild.id, activity_id=actividad_id, role_name=rol
+            )
+            await self._refresh_activity_post(guild.id, actividad_id)
+        except (ValueError, discord.HTTPException) as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"Se quitó **{rol}** de la actividad #{actividad_id}.", ephemeral=True
+        )
+
+@app_commands.command(name="actividades", description="Muestra actividades recientes.")
     @app_commands.guild_only()
     async def list_activities(self, interaction: discord.Interaction) -> None:
         guild = _guild(interaction)
@@ -201,7 +412,7 @@ class ActivityCog(commands.Cog):
             return
         lines = [
             f"**#{item.id} {item.title}** · {item.category} · "
-            f"{item.status} · {discord.utils.format_dt(item.starts_at, 'R')}"
+            f"{item.status} · {_format_utc(item.starts_at)}"
             for item in activities
         ]
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
@@ -247,7 +458,7 @@ class ActivityCog(commands.Cog):
             return
         lines = [
             f"**#{item.id} {item.title}** · {item.category} · {item.status} · "
-            f"{discord.utils.format_dt(item.starts_at, 'F')}"
+            f"{_format_utc(item.starts_at)}"
             for item in activities
         ]
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
@@ -258,15 +469,12 @@ class ActivityCog(commands.Cog):
         if not await self._deny_unless_authorized(interaction, "activity.economy"):
             return
         guild = _guild(interaction)
-        tz = ZoneInfo(await self.service.get_guild_timezone(guild.id))
-        local_end = datetime.now(tz)
-        local_start = local_end - timedelta(days=7)
-        start_at = local_start.astimezone(timezone.utc)
-        end_at = local_end.astimezone(timezone.utc)
+        end_at = datetime.now(timezone.utc)
+        start_at = end_at - timedelta(days=7)
         report = await self.service.weekly_report(guild.id, start_at, end_at)
         await interaction.response.send_message(
-            f"**Informe semanal · {local_start:%d/%m %H:%M} a "
-            f"{local_end:%d/%m %H:%M} ({tz.key})**\n"
+            f"**Informe semanal UTC · {start_at:%d/%m %H:%M} a "
+            f"{end_at:%d/%m %H:%M}**\n"
             f"Actividades: {report['activities']} "
             f"(finalizadas: {report['completed']})\n"
             f"Asistencias: {report['present']} · Ausencias: {report['absent']} "
@@ -306,39 +514,12 @@ class ActivityCog(commands.Cog):
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
             return
+        await self._refresh_activity_post(guild.id, activity_id)
         await interaction.response.send_message(
             f"La actividad #{activity.id} ahora está en estado **{activity.status}**."
             + (f" Motivo: {reason}" if reason else ""),
             ephemeral=True,
         )
-
-    @app_commands.command(name="inscribirme", description="Solicita una plaza en una actividad.")
-    @app_commands.guild_only()
-    async def enroll(
-        self,
-        interaction: discord.Interaction,
-        activity_id: int,
-        personaje: str | None = None,
-    ) -> None:
-        guild = _guild(interaction)
-        try:
-            enrollment, queue_position = await self.service.enroll(
-                guild_id=guild.id,
-                guild_name=guild.name,
-                actor_user_id=interaction.user.id,
-                activity_id=activity_id,
-                character_name=personaje,
-            )
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
-            return
-        if enrollment.status == "confirmed":
-            message = f"Inscripción confirmada para la actividad #{activity_id}."
-        else:
-            message = (
-                f"Actividad llena. Estás en la lista de espera, posición {queue_position}."
-            )
-        await interaction.response.send_message(message, ephemeral=True)
 
     @app_commands.command(name="cancelar_inscripcion", description="Cancela tu inscripción.")
     @app_commands.guild_only()
@@ -357,50 +538,6 @@ class ActivityCog(commands.Cog):
             await interaction.response.send_message(str(error), ephemeral=True)
             return
         message = f"Cancelaste tu inscripción en la actividad #{activity_id}."
-        if promoted_user_id:
-            message += f" <@{promoted_user_id}> recibió la plaza liberada."
-        await interaction.response.send_message(message, ephemeral=True)
-
-    @app_commands.command(
-        name="inscripcion_gestionar",
-        description="Confirma o rechaza una inscripción.",
-    )
-    @app_commands.guild_only()
-    @app_commands.choices(
-        estado=[
-            app_commands.Choice(name="Confirmar", value="confirmed"),
-            app_commands.Choice(name="Rechazar", value="rejected"),
-        ]
-    )
-    async def moderate_enrollment(
-        self,
-        interaction: discord.Interaction,
-        activity_id: int,
-        miembro: discord.Member,
-        estado: app_commands.Choice[str],
-        motivo: str = "",
-        personaje: str | None = None,
-    ) -> None:
-        if not await self._deny_unless_authorized(
-            interaction, "activity.manage", activity_id
-        ):
-            return
-        guild = _guild(interaction)
-        try:
-            enrollment, promoted_user_id = await self.service.moderate_enrollment(
-                guild_id=guild.id,
-                guild_name=guild.name,
-                actor_user_id=interaction.user.id,
-                activity_id=activity_id,
-                target_user_id=miembro.id,
-                new_status=estado.value,
-                reason=motivo,
-                character_name=personaje,
-            )
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
-            return
-        message = f"Inscripción de {miembro.mention}: **{enrollment.status}**."
         if promoted_user_id:
             message += f" <@{promoted_user_id}> recibió la plaza liberada."
         await interaction.response.send_message(message, ephemeral=True)
