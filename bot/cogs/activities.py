@@ -38,12 +38,39 @@ def _parse_datetime(value: str) -> datetime:
             parsed = datetime.fromisoformat(f"{date_part}T{time_part}")
     except ValueError as error:
         raise ValueError(
-            "Inicio inválido. Usa fecha y hora UTC, por ejemplo "
-            "'2026-11-01 18' o '2026-11-01 18:30'."
+            "Fecha y hora UTC inválidas. Usa, por ejemplo, "
+            "'2026-11-01T18:30:00'."
         ) from error
     if parsed.tzinfo is not None and parsed.utcoffset() is not None:
         raise ValueError("Escribe la hora en UTC, sin indicar otra zona horaria.")
     return parsed.replace(tzinfo=timezone.utc)
+
+
+def _parse_start_time(value: str) -> datetime:
+    raw = value.strip()
+    try:
+        if ":" in raw:
+            if raw.count(":") != 1:
+                raise ValueError
+            hour_text, minute_text = raw.split(":")
+        else:
+            hour_text, minute_text = raw, "0"
+        if not hour_text.isdigit() or not minute_text.isdigit():
+            raise ValueError
+        hour = int(hour_text)
+        minute = int(minute_text)
+        if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+            raise ValueError
+    except ValueError as error:
+        raise ValueError(
+            "Hora inválida. Escribe solo la hora UTC como '18' o '16:52'."
+        ) from error
+
+    now = datetime.now(timezone.utc)
+    starts_at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if starts_at <= now:
+        starts_at += timedelta(days=1)
+    return starts_at
 
 
 def _format_utc(value: datetime) -> str:
@@ -215,7 +242,7 @@ class ActivityCog(commands.Cog):
             activity = await self.service.create_activity(
                 guild_id=guild.id, guild_name=guild.name,
                 actor_user_id=interaction.user.id, category=categoria.value,
-                title=titulo, starts_at=_parse_datetime(inicio),
+                title=titulo, starts_at=_parse_start_time(inicio),
                 location=ubicacion.value, capacity=None,
                 description=descripcion, requirements="",
             )
