@@ -251,6 +251,22 @@ class ActivityCog(commands.Cog):
             for role in roles if current.casefold() in role.name.casefold()
         ][:25]
 
+    async def _autocomplete_activity(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[int]]:
+        if interaction.guild is None:
+            return []
+        activities = await self.service.list_activities(interaction.guild.id, limit=25)
+        query = current.strip().casefold()
+        return [
+            app_commands.Choice(
+                name=f"#{activity.id} · {activity.title}"[:100],
+                value=activity.id,
+            )
+            for activity in activities
+            if not query or query in str(activity.id) or query in activity.title.casefold()
+        ][:25]
+
     async def _activity_embed(
         self, guild_id: int, activity: Activity
     ) -> discord.Embed:
@@ -373,6 +389,7 @@ class ActivityCog(commands.Cog):
         await interaction.response.send_message(f"Rol **{nombre}** eliminado.", ephemeral=True)
 
     @app_commands.command(name="actividad_rol_agregar", description="Añade un rol y sus cupos.")
+    @app_commands.autocomplete(actividad_id=_autocomplete_activity)
     @app_commands.guild_only()
     @app_commands.autocomplete(rol=_autocomplete_game_role)
     async def add_activity_role(
@@ -397,6 +414,7 @@ class ActivityCog(commands.Cog):
         )
 
     @app_commands.command(name="actividad_rol_quitar", description="Quita un rol de una actividad.")
+    @app_commands.autocomplete(actividad_id=_autocomplete_activity)
     @app_commands.guild_only()
     @app_commands.autocomplete(rol=_autocomplete_game_role)
     async def remove_activity_role(
@@ -503,6 +521,7 @@ class ActivityCog(commands.Cog):
         )
 
     @app_commands.command(name="actividad_estado", description="Cambia el estado de una actividad.")
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     @app_commands.choices(
         state=[app_commands.Choice(name=state, value=state) for state in ACTIVITY_STATES]
@@ -539,6 +558,7 @@ class ActivityCog(commands.Cog):
         )
 
     @app_commands.command(name="cancelar_inscripcion", description="Cancela tu inscripción.")
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     async def cancel_enrollment(
         self, interaction: discord.Interaction, activity_id: int
@@ -561,6 +581,7 @@ class ActivityCog(commands.Cog):
         await interaction.response.send_message(message, ephemeral=True)
 
     @app_commands.command(name="actividad_inscritos", description="Muestra inscritos y lista de espera.")
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     async def list_enrollments(
         self, interaction: discord.Interaction, activity_id: int
@@ -591,6 +612,7 @@ class ActivityCog(commands.Cog):
         )
 
     @app_commands.command(name="asistencia", description="Registra la asistencia de un participante.")
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     @app_commands.choices(
         status=[
@@ -635,6 +657,7 @@ class ActivityCog(commands.Cog):
         )
 
     @app_commands.command(name="actividad_resultado", description="Registra el resultado de una actividad.")
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     @app_commands.choices(
         outcome=[
@@ -730,6 +753,7 @@ class ActivityCog(commands.Cog):
         )
 
     @app_commands.command(name="actividad_botin", description="Registra un objeto obtenido en una actividad.")
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     async def add_loot(
         self,
@@ -774,6 +798,7 @@ class ActivityCog(commands.Cog):
 
     @app_commands.command(
         name="actividad_silver",
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
         description="Registra un ingreso o gasto real de la actividad finalizada.",
     )
     @app_commands.guild_only()
@@ -847,6 +872,7 @@ class ActivityCog(commands.Cog):
         )
 
     @app_commands.command(name="actividad_auditoria", description="Consulta cambios recientes de una actividad.")
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     async def activity_audit(
         self, interaction: discord.Interaction, activity_id: int
