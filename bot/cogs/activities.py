@@ -225,6 +225,19 @@ class ActivityCog(commands.Cog):
         )
         return False
 
+    async def _autocomplete_composition(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        if interaction.guild is None:
+            return []
+        compositions = await self.service.list_compositions(interaction.guild.id)
+        query = current.casefold()
+        return [
+            app_commands.Choice(name=str(item["name"])[:100], value=str(item["name"]))
+            for item in compositions
+            if not query or query in str(item["name"]).casefold()
+        ][:25]
+
     @app_commands.command(name="actividad_crear", description="Crea y publica una actividad.")
     @app_commands.guild_only()
     @app_commands.autocomplete(composicion=_autocomplete_composition)
@@ -303,19 +316,6 @@ class ActivityCog(commands.Cog):
         return [
             app_commands.Choice(name=role.name, value=role.name)
             for role in roles if current.casefold() in role.name.casefold()
-        ][:25]
-
-    async def _autocomplete_composition(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        if interaction.guild is None:
-            return []
-        compositions = await self.service.list_compositions(interaction.guild.id)
-        query = current.casefold()
-        return [
-            app_commands.Choice(name=str(item["name"])[:100], value=str(item["name"]))
-            for item in compositions
-            if not query or query in str(item["name"]).casefold()
         ][:25]
 
     async def _autocomplete_activity(
