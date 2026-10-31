@@ -41,7 +41,7 @@ Por defecto, solo administradores de Discord pueden crear actividades, registrar
 - `/actividades`, `/actividad_buscar`, `/actividad_inscritos`: consulta e historial por fecha, categoría, líder o participante.
 - Los botones permiten unirse a un rol o cambiarse a otro si queda cupo; el anuncio muestra los cupos y miembros inscritos. Al cerrar la actividad, ya no se puede inscribir ni cambiar de rol. `/cancelar_inscripcion` cancela tu plaza.
 - `/rol_juego_crear` y `/rol_juego_eliminar`: mantienen la lista de roles del juego. Los roles usados por actividades activas deben quitarse de esas actividades antes de eliminarlos.
-- Al crearla, la actividad queda abierta. `/actividad_cerrar` cierra las inscripciones aunque queden cupos; `/actividad_finalizar` marca que ya terminó; `/actividad_cancelar` la cancela y `/actividad_archivar` archiva una finalizada.
+- Al crearla, la actividad queda abierta. En `/actividad_estado` selecciona la actividad por nombre y elige una acción en español: cerrar inscripciones, finalizar, cancelar o archivar.
 - `/asistencia`: registra asistencia, ausencia o justificación; la llegada se registra con la hora UTC actual al marcar asistencia; la salida puede indicarse en formato `AAAA-MM-DD HH:mm`.
 - `/actividad_resultado`: registra el resumen al finalizar.
 - `/banco_crear`, `/ubicacion_crear`, `/actividad_botin`, `/botin_mover`: registra bancos, botín y movimientos físicos. Valor estimado y Silver real se mantienen separados.

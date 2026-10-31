@@ -301,15 +301,15 @@ class ActivityCog(commands.Cog):
     ) -> list[app_commands.Choice[int]]:
         if interaction.guild is None:
             return []
-        activities = await self.service.list_activities(interaction.guild.id, limit=25)
-        query = current.strip().casefold()
+        activities = await self.service.autocomplete_activities(
+            interaction.guild.id, str(current)
+        )
         return [
             app_commands.Choice(
                 name=f"#{activity.id} · {activity.title}"[:100],
                 value=activity.id,
             )
             for activity in activities
-            if not query or query in str(activity.id) or query in activity.title.casefold()
         ][:25]
 
     async def _activity_embed(
@@ -569,7 +569,10 @@ class ActivityCog(commands.Cog):
         )
 
     async def _apply_activity_state(
-        self, interaction: discord.Interaction, activity_id: int, new_state: str,
+        self,
+        interaction: discord.Interaction,
+        activity_id: int,
+        new_state: str,
         reason: str = "",
     ) -> None:
         if not await self._deny_unless_authorized(
@@ -597,52 +600,34 @@ class ActivityCog(commands.Cog):
         )
 
     @app_commands.command(
-        name="actividad_cerrar",
-        description="Cierra las inscripciones aunque aún queden cupos libres.",
+        name="actividad_estado",
+        description="Cambia el estado de una actividad.",
     )
-    @app_commands.autocomplete(activity_id=_autocomplete_activity)
-    @app_commands.guild_only()
-    async def close_activity(
-        self, interaction: discord.Interaction, activity_id: int
-    ) -> None:
-        await self._apply_activity_state(interaction, activity_id, "closed")
-
-    @app_commands.command(
-        name="actividad_finalizar",
-        description="Marca la actividad cerrada como finalizada.",
+    @app_commands.autocomplete(actividad=_autocomplete_activity)
+    @app_commands.choices(
+        estado=[
+            app_commands.Choice(name="Cerrar inscripciones", value="closed"),
+            app_commands.Choice(name="Finalizar actividad", value="completed"),
+            app_commands.Choice(name="Cancelar actividad", value="cancelled"),
+            app_commands.Choice(name="Archivar actividad", value="archived"),
+        ]
     )
-    @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
-    async def finish_activity(
-        self, interaction: discord.Interaction, activity_id: int
-    ) -> None:
-        await self._apply_activity_state(interaction, activity_id, "completed")
-
-    @app_commands.command(
-        name="actividad_cancelar",
-        description="Cancela una actividad abierta o cerrada.",
-    )
-    @app_commands.autocomplete(activity_id=_autocomplete_activity)
-    @app_commands.guild_only()
-    async def cancel_activity(
-        self, interaction: discord.Interaction, activity_id: int, motivo: str
+    async def set_activity_state(
+        self,
+        interaction: discord.Interaction,
+        actividad: int,
+        estado: app_commands.Choice[str],
+        motivo: str = "",
     ) -> None:
         await self._apply_activity_state(
-            interaction, activity_id, "cancelled", motivo
+            interaction,
+            actividad,
+            estado.value,
+            motivo,
         )
 
-    @app_commands.command(
-        name="actividad_archivar",
-        description="Archiva una actividad finalizada.",
-    )
-    @app_commands.autocomplete(activity_id=_autocomplete_activity)
-    @app_commands.guild_only()
-    async def archive_activity(
-        self, interaction: discord.Interaction, activity_id: int
-    ) -> None:
-        await self._apply_activity_state(interaction, activity_id, "archived")
-
-    @app_commands.command(name="cancelar_inscripcion", description="Cancela tu inscripción.")
+@app_commands.command(name="cancelar_inscripcion", description="Cancela tu inscripción.")
     @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     async def cancel_enrollment(
