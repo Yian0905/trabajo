@@ -110,9 +110,33 @@ class ActivityRoleView(discord.ui.View):
         for index, role in enumerate(roles):
             occupied = len(role["user_ids"])
             capacity = int(role["capacity"])
+            role_name = str(role["name"])
+            normalized_name = role_name.casefold()
+            emoji = next(
+                (
+                    icon
+                    for keyword, icon in (
+                        ("flamig", "🔥"),
+                        ("flaming", "🔥"),
+                        ("tank", "🛡️"),
+                        ("tanque", "🛡️"),
+                        ("dps", "⚔️"),
+                        ("heler", "✨"),
+                        ("healer", "✨"),
+                        ("buffer", "✨"),
+                    )
+                    if keyword in normalized_name
+                ),
+                None,
+            )
             button = discord.ui.Button(
-                label=f"{role['name']} {occupied}/{capacity}"[:80],
-                style=discord.ButtonStyle.primary,
+                label=f"{role_name} · {occupied}/{capacity}"[:80],
+                emoji=emoji,
+                style=(
+                    discord.ButtonStyle.secondary
+                    if occupied >= capacity
+                    else discord.ButtonStyle.primary
+                ),
                 custom_id=f"activity_role:{activity_id}:{role['slot_id']}",
                 disabled=not is_open,
                 row=index // 5,
@@ -371,10 +395,17 @@ class ActivityCog(commands.Cog):
     async def _activity_embed(
         self, guild_id: int, activity: Activity
     ) -> discord.Embed:
+        status_colors = {
+            "open": discord.Color.green(),
+            "closed": discord.Color.gold(),
+            "completed": discord.Color.blurple(),
+            "cancelled": discord.Color.red(),
+            "archived": discord.Color.dark_grey(),
+        }
         embed = discord.Embed(
-            title=activity.title,
+            title=f"⚔️ {activity.title}",
             description=activity.description or "Actividad del gremio",
-            color=discord.Color.blurple(),
+            color=status_colors.get(activity.status, discord.Color.blurple()),
         )
         organizer_user_id = await self._actor_user_id(
             guild_id, activity.creator_member_id
@@ -384,12 +415,24 @@ class ActivityCog(commands.Cog):
             value=f"<@{organizer_user_id}>" if organizer_user_id else "No disponible",
             inline=True,
         )
-        embed.add_field(name="Categoría", value=activity.category, inline=True)
-        embed.add_field(name="Inicio (UTC)", value=_format_utc(activity.starts_at), inline=True)
-        embed.add_field(name="Ubicación", value=activity.location, inline=True)
-        embed.add_field(
-            name="Estado", value=_activity_status_label(activity.status), inline=True
+        starts_at_utc = (
+            activity.starts_at.replace(tzinfo=timezone.utc)
+            if activity.starts_at.tzinfo is None
+            else activity.starts_at.astimezone(timezone.utc)
         )
+        embed.add_field(
+            name="Inicio · UTC",
+            value=starts_at_utc.strftime("%d/%m · %H:%M UTC"),
+            inline=True,
+        )
+        embed.add_field(name="Ubicación", value=activity.location, inline=True)
+        embed.add_field(name="Categoría", value=activity.category.replace("_", " ").title(), inline=True)
+        embed.add_field(
+            name="Estado",
+            value=f"{'🟢' if activity.status == 'open' else '🔒' if activity.status == 'closed' else '✅' if activity.status in {'completed', 'archived'} else '🔴'} {_activity_status_label(activity.status)}",
+            inline=True,
+        )
+
         roles = await self.service.role_signup_overview(
             guild_id=guild_id, activity_id=activity.id
         )
@@ -397,39 +440,48 @@ class ActivityCog(commands.Cog):
             lines = []
             for role in roles:
                 users = role["user_ids"]
-                names = ", ".join(f"<@{uid}>" for uid in users[:5]) or "Sin miembros"
-                if len(users) > 5:
-                    names += f" y {len(users) - 5} más"
+                occupied = len(users)
+                capacity = int(role["capacity"])
+                filled = min(occupied, capacity)
+                filled_blocks = round(filled / capacity * 10) if capacity else 0
+                bar = "🟩" * filled_blocks + "⬜" * (10 - filled_blocks)
+                visible_users = users[:5]
+                member_names = ", ".join(f"<@{uid}>" for uid in visible_users) or "Aún sin inscritos"
+                if len(users) > len(visible_users):
+                    member_names += f" y {len(users) - len(visible_users)} más"
                 lines.append(
-                    f"**{role['name']} {len(users)}/{role['capacity']}** · {names}"
+                    f"**{role['name']} · {occupied}/{capacity}**  {bar}\n"
+                    f"{member_names}"
                 )
             chunks = []
             current = ""
             for line in lines:
-                if current and len(current) + len(line) + 1 > 900:
+                if current and len(current) + len(line) + 1 > 950:
                     chunks.append(current)
                     current = ""
-                current = f"{current}\n{line}".strip()
+                current = f"{current}\n\n{line}".strip()
             if current:
                 chunks.append(current)
             for index, chunk in enumerate(chunks, start=1):
                 embed.add_field(
-                    name="Roles requeridos" if len(chunks) == 1 else f"Roles requeridos · {index}",
+                    name="Requerimientos · roles" if len(chunks) == 1 else f"Requerimientos · {index}",
                     value=chunk,
                     inline=False,
                 )
             embed.add_field(
-                name="Miembros",
-                value=f"{sum(int(role['capacity']) for role in roles)} cupos por rol",
+                name="Personas",
+                value=f"{sum(len(role['user_ids']) for role in roles)}/{sum(int(role['capacity']) for role in roles)} inscritos",
                 inline=True,
             )
         else:
             embed.add_field(
-                name="Roles requeridos",
+                name="Requerimientos · roles",
                 value="El organizador está configurando los roles y sus cupos.",
                 inline=False,
             )
-        embed.set_footer(text=f"Actividad #{activity.id} · Pulsa el botón de tu rol para unirte")
+        embed.set_footer(
+            text=f"Actividad #{activity.id} · Pulsa el botón del rol para unirte o cambiarte"
+        )
         return embed
 
     def _role_view(
@@ -779,18 +831,36 @@ class ActivityCog(commands.Cog):
         guild_silver = report["guild_silver"]
         distributed = report["distributed_silver"]
         unassigned = report["unassigned_silver"]
-        summary = (
-            f"**Informe Silver UTC · {start_at:%Y-%m-%d %H:%M} a "
-            f"{end_inclusive:%Y-%m-%d %H:%M}**\n"
-            f"Actividades finalizadas: {len(activity_reports)} · "
-            f"Silver total: **{gross:,}**\n"
-            f"Gremio ({porcentaje_gremio}%): **{guild_silver:,}** · "
-            f"Repartido: **{distributed:,}** · "
-            f"Sin repartir: **{unassigned:,}** · "
-            f"Sin Silver registrado: **{len(report['missing_silver'])}** · "
-            f"Ya en cuenta de pagos: **{report['already_settled']}**"
+        summary_embed = discord.Embed(
+            title="💰 Informe semanal de Silver",
+            description=(
+                f"**Periodo UTC** · {start_at:%Y-%m-%d %H:%M} — "
+                f"{end_inclusive:%Y-%m-%d %H:%M}"
+            ),
+            color=discord.Color.gold(),
         )
-        await interaction.followup.send(summary, ephemeral=True)
+        summary_embed.add_field(name="Silver total", value=f"**{gross:,}**", inline=True)
+        summary_embed.add_field(
+            name=f"Fondo del gremio · {porcentaje_gremio}%",
+            value=f"**{guild_silver:,}**",
+            inline=True,
+        )
+        summary_embed.add_field(name="Para repartir", value=f"**{distributed:,}**", inline=True)
+        summary_embed.add_field(name="Actividades", value=str(len(activity_reports)), inline=True)
+        summary_embed.add_field(name="Sin repartir", value=f"{unassigned:,}", inline=True)
+        summary_embed.add_field(
+            name="Ya liquidadas", value=str(report["already_settled"]), inline=True
+        )
+        if report["missing_silver"]:
+            summary_embed.add_field(
+                name="Pendiente de registrar",
+                value=f"{len(report['missing_silver'])} actividades sin Silver",
+                inline=False,
+            )
+        summary_embed.set_footer(
+            text="El reparto se calcula por actividad y luego se suma por miembro."
+        )
+        await interaction.followup.send(embed=summary_embed, ephemeral=True)
 
         lines: list[str] = []
         for item in activity_reports:
@@ -846,8 +916,13 @@ class ActivityCog(commands.Cog):
                 current = candidate
         if current:
             chunks.append(current)
-        for chunk in chunks:
-            await interaction.followup.send(chunk, ephemeral=True)
+        for index, chunk in enumerate(chunks, start=1):
+            detail_embed = discord.Embed(
+                title=f"📊 Detalle del reparto · {index}/{len(chunks)}",
+                description=chunk,
+                color=discord.Color.blurple(),
+            )
+            await interaction.followup.send(embed=detail_embed, ephemeral=True)
 
     @app_commands.command(
         name="pagar",
@@ -919,21 +994,36 @@ class ActivityCog(commands.Cog):
         names = await self._display_member_names(
             guild, {item["discord_user_id"] for item in payouts}
         )
-        summary = (
-            f"**Cuenta de pagos #{settlement.id} · UTC "
-            f"{start_at:%Y-%m-%d %H:%M} a {end_inclusive:%Y-%m-%d %H:%M}**\n"
-            f"Actividades: {len(details['activity_ids'])} · Total: "
-            f"{settlement.gross_silver:,} Silver · Gremio "
-            f"({porcentaje_gremio}%): {settlement.guild_silver:,} · "
-            f"Para miembros: {settlement.distributed_silver:,} Silver\n"
-            f"Pagos: 0/{len(payouts)} pagados. Todos empiezan como **No pagado**. "
-            f"Usa /pago_estado para actualizar."
+        summary_embed = discord.Embed(
+            title=f"💰 Cuenta de pagos #{settlement.id}",
+            description=(
+                f"**Periodo UTC** · {start_at:%Y-%m-%d %H:%M} — "
+                f"{end_inclusive:%Y-%m-%d %H:%M}\n"
+                f"**{len(details['activity_ids'])} actividades** · "
+                f"Estado inicial: **No pagado**"
+            ),
+            color=discord.Color.gold(),
         )
-        await interaction.followup.send(summary, ephemeral=True)
+        summary_embed.add_field(
+            name="Silver total", value=f"{settlement.gross_silver:,}", inline=True
+        )
+        summary_embed.add_field(
+            name=f"Fondo del gremio · {porcentaje_gremio}%",
+            value=f"{settlement.guild_silver:,}",
+            inline=True,
+        )
+        summary_embed.add_field(
+            name="Para miembros", value=f"{settlement.distributed_silver:,}", inline=True
+        )
+        summary_embed.add_field(
+            name="Pagos", value=f"0/{len(payouts)} pagados", inline=False
+        )
+        summary_embed.set_footer(text="Actualiza el estado de cada persona con /pago_estado.")
+        await interaction.followup.send(embed=summary_embed, ephemeral=True)
         lines = [
-            f"{names[item['discord_user_id']]} — {item['amount']:,} Silver · No pagado"
+            f"🕓 **{names[item['discord_user_id']]}** — {item['amount']:,} Silver · No pagado"
             for item in payouts
-        ]
+        ] or ["No hay miembros con Silver por repartir en este periodo."]
         payout_chunks: list[str] = []
         payout_chunk = ""
         for line in lines:
@@ -945,8 +1035,16 @@ class ActivityCog(commands.Cog):
                 payout_chunk = candidate
         if payout_chunk:
             payout_chunks.append(payout_chunk)
-        for chunk in payout_chunks:
-            await interaction.followup.send(chunk, ephemeral=True)
+        for index, chunk in enumerate(payout_chunks, start=1):
+            payout_embed = discord.Embed(
+                title=f"👥 Miembros por pagar · cuenta #{settlement.id}",
+                description=chunk,
+                color=discord.Color.gold(),
+            )
+            payout_embed.set_footer(
+                text=f"Listado {index}/{len(payout_chunks)} · Usa /pago_estado para actualizar."
+            )
+            await interaction.followup.send(embed=payout_embed, ephemeral=True)
 
     @app_commands.command(
         name="pago_cancelar",
@@ -1051,7 +1149,6 @@ class ActivityCog(commands.Cog):
             )
             return
         await interaction.response.defer(ephemeral=True)
-        lines: list[str] = []
         for settlement in settlements:
             details = await self.service.get_settlement_details(
                 guild.id, settlement.id
@@ -1066,34 +1163,59 @@ class ActivityCog(commands.Cog):
             total_count = details["total_count"]
             status_label = {
                 "open": "Abierta",
-                "closed": "Cerrada",
+                "closed": "Pagada y archivada",
                 "cancelled": "Cancelada",
             }.get(settlement.status, settlement.status)
-            lines.append(
-                f"**Cuenta #{settlement.id} · {status_label} · "
-                f"{settlement.start_at:%Y-%m-%d}–"
-                f"{(settlement.end_at - timedelta(minutes=1)):%Y-%m-%d}** "
-                f"({paid_count}/{total_count} pagados)"
-            )
-            lines.extend(
-                f"{names[item['discord_user_id']]} — {item['amount']:,} Silver · "
+            status_color = {
+                "open": discord.Color.gold(),
+                "closed": discord.Color.green(),
+                "cancelled": discord.Color.dark_grey(),
+            }.get(settlement.status, discord.Color.blurple())
+            payout_lines = [
+                f"{'✅' if item['status'] == 'paid' else '🕓'} "
+                f"**{names[item['discord_user_id']]}** — {item['amount']:,} Silver · "
                 f"{'Pagado' if item['status'] == 'paid' else 'No pagado'}"
                 for item in payouts
+            ] or ["No hay pagos asignados."]
+            description = (
+                f"**Periodo UTC** · {settlement.start_at:%Y-%m-%d} — "
+                f"{(settlement.end_at - timedelta(minutes=1)):%Y-%m-%d}\n"
+                f"**{paid_count}/{total_count} pagos completados**"
             )
-
-        chunks: list[str] = []
-        current = ""
-        for line in lines:
-            candidate = f"{current}\n{line}" if current else line
-            if len(candidate) > 1800 and current:
+            embed = discord.Embed(
+                title=f"💰 Cuenta #{settlement.id} · {status_label}",
+                description=description,
+                color=status_color,
+            )
+            embed.add_field(
+                name="Silver total", value=f"{settlement.gross_silver:,}", inline=True
+            )
+            embed.add_field(
+                name="Gremio", value=f"{settlement.guild_silver:,}", inline=True
+            )
+            embed.add_field(
+                name="Miembros", value=f"{settlement.distributed_silver:,}", inline=True
+            )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            chunks: list[str] = []
+            current = ""
+            for line in payout_lines:
+                candidate = f"{current}\n{line}" if current else line
+                if len(candidate) > 3500 and current:
+                    chunks.append(current)
+                    current = line
+                else:
+                    current = candidate
+            if current:
                 chunks.append(current)
-                current = line
-            else:
-                current = candidate
-        if current:
-            chunks.append(current)
-        for chunk in chunks:
-            await interaction.followup.send(chunk, ephemeral=True)
+            for index, chunk in enumerate(chunks, start=1):
+                details_embed = discord.Embed(
+                    title=f"👥 Pagos por miembro · cuenta #{settlement.id}",
+                    description=chunk,
+                    color=status_color,
+                )
+                details_embed.set_footer(text=f"Listado {index}/{len(chunks)}")
+                await interaction.followup.send(embed=details_embed, ephemeral=True)
 
     async def _apply_activity_state(
         self,
