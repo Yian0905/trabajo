@@ -14,6 +14,8 @@ from bot.models import (
     Guild,
     GuildMember,
     ItemMovement,
+    SilverSettlement,
+    SilverSettlementActivity,
 )
 from bot.services.common import ServiceBase, _snapshot
 
@@ -192,6 +194,31 @@ class ReportingOperations(ServiceBase):
         from bot.services.records import _TOTAL_SILVER_DESCRIPTION
 
         async with self.sessions() as session:
+            settled_activity_ids = (
+                select(SilverSettlementActivity.activity_id)
+                .join(
+                    SilverSettlement,
+                    SilverSettlementActivity.settlement_id == SilverSettlement.id,
+                )
+                .where(
+                    SilverSettlement.guild_id == guild_id,
+                    SilverSettlement.status.in_(("open", "closed")),
+                )
+            )
+            settled_count = await session.scalar(
+                select(func.count(SilverSettlementActivity.id))
+                .join(
+                    SilverSettlement,
+                    SilverSettlementActivity.settlement_id == SilverSettlement.id,
+                )
+                .join(Activity, SilverSettlementActivity.activity_id == Activity.id)
+                .where(
+                    SilverSettlement.guild_id == guild_id,
+                    SilverSettlement.status.in_(("open", "closed")),
+                    Activity.starts_at >= start_at,
+                    Activity.starts_at < end_at,
+                )
+            )
             activities = list(
                 await session.scalars(
                     select(Activity)
@@ -200,6 +227,7 @@ class ReportingOperations(ServiceBase):
                         Activity.starts_at >= start_at,
                         Activity.starts_at < end_at,
                         Activity.status.in_(("completed", "archived")),
+                        Activity.id.not_in(settled_activity_ids),
                     )
                     .order_by(Activity.starts_at, Activity.id)
                 )
@@ -214,6 +242,7 @@ class ReportingOperations(ServiceBase):
                 "distributed_silver": 0,
                 "unassigned_silver": 0,
                 "missing_silver": [],
+                "already_settled": settled_count or 0,
             }
 
             for activity in activities:
