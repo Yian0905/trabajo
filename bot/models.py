@@ -120,8 +120,7 @@ class Activity(Base):
             name="ck_activity_category",
         ),
         CheckConstraint(
-            "status IN ('draft', 'open', 'closed', 'preparation', 'in_progress', "
-            "'completed', 'cancelled', 'archived')",
+            "status IN ('open', 'closed', 'completed', 'cancelled', 'archived')",
             name="ck_activity_status",
         ),
     )
