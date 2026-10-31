@@ -2,7 +2,14 @@ from datetime import datetime, timezone
 
 from sqlalchemy import case, func, select, update
 
-from bot.models import Activity, Attendance, Enrollment, GuildMember
+from bot.models import (
+    Activity,
+    Attendance,
+    Enrollment,
+    GuildMember,
+    SilverSettlement,
+    SilverSettlementActivity,
+)
 from bot.services.common import ServiceBase, _snapshot
 from bot.services.constants import ATTENDANCE_STATES
 
@@ -375,6 +382,23 @@ class EnrollmentOperations(ServiceBase):
             actor = await self._ensure_member(
                 session, guild_id, guild_name, actor_user_id
             )
+            active_settlement = await session.scalar(
+                select(SilverSettlementActivity.id)
+                .join(
+                    SilverSettlement,
+                    SilverSettlementActivity.settlement_id == SilverSettlement.id,
+                )
+                .where(
+                    SilverSettlementActivity.activity_id == activity_id,
+                    SilverSettlement.status.in_(("open", "closed")),
+                )
+                .limit(1)
+            )
+            if active_settlement is not None:
+                raise ValueError(
+                    "Esta actividad pertenece a una cuenta de pagos. "
+                    "Cancela la cuenta antes de cambiar la asistencia."
+                )
             enrollment = await session.scalar(
                 select(Enrollment)
                 .join(Activity, Enrollment.activity_id == Activity.id)
