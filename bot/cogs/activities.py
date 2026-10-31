@@ -190,6 +190,248 @@ class ActivityRoleView(discord.ui.View):
         return callback
 
 
+class AttendanceBulkView(discord.ui.View):
+    def __init__(
+        self, cog: "ActivityCog", activity_id: int, owner_user_id: int
+    ) -> None:
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.activity_id = activity_id
+        self.owner_user_id = owner_user_id
+        self.selected_user_ids: list[int] = []
+        self.members = discord.ui.UserSelect(
+            placeholder="Selecciona hasta 25 inscritos que asistieron",
+            min_values=1,
+            max_values=25,
+        )
+        self.members.callback = self._remember_selection
+        self.add_item(self.members)
+
+    async def _remember_selection(
+        self, interaction: discord.Interaction
+    ) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien abrió esta lista puede seleccionarlos.",
+                ephemeral=True,
+            )
+            return
+        self.selected_user_ids = [member.id for member in self.members.values]
+        await interaction.response.defer()
+
+    @discord.ui.button(label="Guardar asistencia", style=discord.ButtonStyle.success)
+    async def save_attendance(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien abrió esta lista puede guardarla.", ephemeral=True
+            )
+            return
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Usa este selector dentro del servidor.", ephemeral=True
+            )
+            return
+        if not await self.cog._authorized(
+            interaction, "activity.attendance", self.activity_id
+        ):
+            await interaction.response.send_message(
+                "Ya no tienes permiso para registrar asistencia.", ephemeral=True
+            )
+            return
+        user_ids = self.selected_user_ids
+        if not user_ids:
+            await interaction.response.send_message(
+                "Primero selecciona a quienes asistieron.", ephemeral=True
+            )
+            return
+        try:
+            count = await self.cog.service.mark_attendance_present_bulk(
+                guild_id=interaction.guild.id,
+                guild_name=interaction.guild.name,
+                actor_user_id=interaction.user.id,
+                activity_id=self.activity_id,
+                target_user_ids=user_ids,
+            )
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            content=(
+                f"Registré como **Asistió** a {count} persona(s). "
+                "Vuelve a usar /asistencia_lote para marcar otro grupo."
+            ),
+            view=None,
+        )
+
+
+class PayoutBatchView(discord.ui.View):
+    def __init__(
+        self, cog: "ActivityCog", settlement_id: int, owner_user_id: int
+    ) -> None:
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.settlement_id = settlement_id
+        self.owner_user_id = owner_user_id
+        self.selected_user_ids: list[int] = []
+        self.members = discord.ui.UserSelect(
+            placeholder="Selecciona hasta 25 miembros con pago pendiente",
+            min_values=1,
+            max_values=25,
+        )
+        self.members.callback = self._remember_selection
+        self.add_item(self.members)
+
+    async def _remember_selection(
+        self, interaction: discord.Interaction
+    ) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien abrió esta cuenta puede seleccionar miembros.",
+                ephemeral=True,
+            )
+            return
+        self.selected_user_ids = [member.id for member in self.members.values]
+        await interaction.response.defer()
+
+    @discord.ui.button(label="Revisar pagos seleccionados", style=discord.ButtonStyle.primary)
+    async def review_selection(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien abrió esta cuenta puede actualizar los pagos.",
+                ephemeral=True,
+            )
+            return
+        user_ids = self.selected_user_ids
+        if not user_ids:
+            await interaction.response.send_message(
+                "Primero selecciona los miembros a los que ya pagaste.",
+                ephemeral=True,
+            )
+            return
+        await self.cog._request_payout_batch(
+            interaction, self.settlement_id, user_ids
+        )
+
+
+class FinalPayoutConfirmationView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "ActivityCog",
+        settlement_id: int,
+        target_user_ids: list[int],
+        owner_user_id: int,
+    ) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.settlement_id = settlement_id
+        self.target_user_ids = target_user_ids
+        self.owner_user_id = owner_user_id
+
+    @discord.ui.button(
+        label="Confirmar y cerrar cuenta",
+        style=discord.ButtonStyle.danger,
+    )
+    async def confirm(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien abrió la confirmación puede continuar.",
+                ephemeral=True,
+            )
+            return
+        if not await self.cog._authorized(interaction, "activity.economy"):
+            await interaction.response.send_message(
+                "Ya no tienes permiso para actualizar pagos.", ephemeral=True
+            )
+            return
+        await self.cog._apply_payout_batch(
+            interaction, self.settlement_id, self.target_user_ids
+        )
+
+    @discord.ui.button(label="Volver", style=discord.ButtonStyle.secondary)
+    async def cancel(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien abrió la confirmación puede cancelarla.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.edit_message(
+            content="No se actualizaron los pagos.",
+            view=None,
+        )
+
+
+class WeeklyReportSettlementView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "ActivityCog",
+        owner_user_id: int,
+        start_at: datetime,
+        end_at: datetime,
+        guild_percent: int,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.owner_user_id = owner_user_id
+        self.start_at = start_at
+        self.end_at = end_at
+        self.guild_percent = guild_percent
+
+    @discord.ui.button(
+        label="Crear cuenta de pago con este periodo",
+        style=discord.ButtonStyle.success,
+    )
+    async def create_settlement(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien generó el informe puede crear la cuenta desde aquí.",
+                ephemeral=True,
+            )
+            return
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Usa esta opción dentro del servidor.", ephemeral=True
+            )
+            return
+        if not await self.cog._authorized(interaction, "activity.economy"):
+            await interaction.response.send_message(
+                "Ya no tienes permiso para crear cuentas de pago.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            settlement = await self.cog.service.create_silver_settlement(
+                guild_id=interaction.guild.id,
+                guild_name=interaction.guild.name,
+                actor_user_id=interaction.user.id,
+                start_at=self.start_at,
+                end_at=self.end_at,
+                guild_percent=self.guild_percent,
+            )
+        except ValueError as error:
+            await interaction.followup.send(str(error), ephemeral=True)
+            return
+        await interaction.edit_original_response(view=None)
+        await interaction.followup.send(
+            f"Cuenta de pago **#{settlement.id}** creada con el mismo periodo y "
+            f"porcentaje del informe. Total: **{settlement.gross_silver:,} Silver**; "
+            f"gremio: **{settlement.guild_silver:,}**; miembros: "
+            f"**{settlement.distributed_silver:,}**. Usa /pagos para revisar y marcar pagos.",
+            ephemeral=True,
+        )
+
+
 class ActivityCog(commands.Cog):
     def __init__(self, bot: BotProtocol) -> None:
         self.bot = bot
@@ -703,64 +945,62 @@ class ActivityCog(commands.Cog):
             f"Se quitó **{rol}** de la actividad #{actividad_id}.", ephemeral=True
         )
 
-    @app_commands.command(name="actividades", description="Muestra actividades recientes.")
-    @app_commands.guild_only()
-    async def list_activities(self, interaction: discord.Interaction) -> None:
-        guild = _guild(interaction)
-        activities = await self.service.list_activities(guild.id)
-        if not activities:
-            await interaction.response.send_message(
-                "Todavía no hay actividades registradas.", ephemeral=True
-            )
-            return
-        lines = [
-            f"**#{item.id} {item.title}** · {item.category} · "
-            f"{_activity_status_label(item.status)} · {_format_utc(item.starts_at)}"
-            for item in activities
-        ]
-        await interaction.response.send_message("\n".join(lines), ephemeral=True)
-
-    @app_commands.command(name="actividad_buscar", description="Busca actividades por fecha, categoría o miembro.")
+    @app_commands.command(
+        name="actividades",
+        description="Lista actividades recientes o busca con filtros opcionales.",
+    )
     @app_commands.guild_only()
     @app_commands.choices(
-        category=[
+        categoria=[
             app_commands.Choice(name="PvE", value="pve"),
             app_commands.Choice(name="PvP", value="pvp"),
-            app_commands.Choice(name="Open World", value="open_world"),
+            app_commands.Choice(name="Mundo abierto", value="open_world"),
             app_commands.Choice(name="Recolección", value="gathering"),
         ]
     )
-    async def search_activities(
+    @app_commands.describe(
+        desde="Inicio UTC opcional, por ejemplo 2026-10-26 00:00.",
+        hasta="Fin UTC inclusivo opcional, por ejemplo 2026-11-01 23:59.",
+        categoria="Filtra por tipo de actividad.",
+        organizador="Filtra por quien creó la actividad.",
+        participante="Filtra por un miembro inscrito.",
+    )
+    async def list_activities(
         self,
         interaction: discord.Interaction,
         desde: str | None = None,
         hasta: str | None = None,
-        category: app_commands.Choice[str] | None = None,
-        lider: discord.Member | None = None,
+        categoria: app_commands.Choice[str] | None = None,
+        organizador: discord.Member | None = None,
         participante: discord.Member | None = None,
     ) -> None:
         guild = _guild(interaction)
         try:
             start_after = _parse_datetime(desde) if desde else None
-            start_before = _parse_datetime(hasta) if hasta else None
+            start_before = (
+                _parse_datetime(hasta) + timedelta(minutes=1) if hasta else None
+            )
             if start_after and start_before and start_after >= start_before:
                 raise ValueError("La fecha inicial debe ser anterior a la fecha final.")
             activities = await self.service.search_activities(
                 guild.id,
                 start_after=start_after,
                 start_before=start_before,
-                category=category.value if category else None,
-                leader_user_id=lider.id if lider else None,
+                category=categoria.value if categoria else None,
+                leader_user_id=organizador.id if organizador else None,
                 participant_user_id=participante.id if participante else None,
             )
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
             return
         if not activities:
-            await interaction.response.send_message("No hay resultados.", ephemeral=True)
+            await interaction.response.send_message(
+                "No hay actividades que coincidan con esos filtros.",
+                ephemeral=True,
+            )
             return
         lines = [
-            f"**#{item.id} {item.title}** · {item.category} · "
+            f"**#{item.id} {item.title}** · {item.category.replace('_', ' ').title()} · "
             f"{_activity_status_label(item.status)} · {_format_utc(item.starts_at)}"
             for item in activities
         ]
@@ -862,7 +1102,20 @@ class ActivityCog(commands.Cog):
         summary_embed.set_footer(
             text="El reparto se calcula por actividad y luego se suma por miembro."
         )
-        await interaction.followup.send(embed=summary_embed, ephemeral=True)
+        report_view = (
+            WeeklyReportSettlementView(
+                self,
+                interaction.user.id,
+                start_at,
+                end_at,
+                porcentaje_gremio,
+            )
+            if activity_reports
+            else None
+        )
+        await interaction.followup.send(
+            embed=summary_embed, view=report_view, ephemeral=True
+        )
 
         lines: list[str] = []
         for item in activity_reports:
@@ -1049,6 +1302,37 @@ class ActivityCog(commands.Cog):
             await interaction.followup.send(embed=payout_embed, ephemeral=True)
 
     @app_commands.command(
+        name="pago_lote",
+        description="Marca varios miembros como pagados en una sola acción.",
+    )
+    @app_commands.autocomplete(liquidacion=_autocomplete_settlement)
+    @app_commands.guild_only()
+    async def mark_payouts_bulk(
+        self, interaction: discord.Interaction, liquidacion: int
+    ) -> None:
+        if not await self._deny_unless_authorized(interaction, "activity.economy"):
+            return
+        guild = _guild(interaction)
+        details = await self.service.get_settlement_details(guild.id, liquidacion)
+        if details is None or details["settlement"].status != "open":
+            await interaction.response.send_message(
+                "No encontré una cuenta de pagos abierta con ese ID.",
+                ephemeral=True,
+            )
+            return
+        if not any(item["status"] == "unpaid" for item in details["payouts"]):
+            await interaction.response.send_message(
+                "Esta cuenta no tiene pagos pendientes.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            f"Cuenta **#{liquidacion}** · selecciona hasta 25 miembros que ya "
+            "recibieron su pago. La selección se valida contra esta cuenta.",
+            view=PayoutBatchView(self, liquidacion, interaction.user.id),
+            ephemeral=True,
+        )
+
+    @app_commands.command(
         name="pago_cancelar",
         description="Cancela una cuenta de pagos abierta para volver a calcularla.",
     )
@@ -1098,6 +1382,33 @@ class ActivityCog(commands.Cog):
         if not await self._deny_unless_authorized(interaction, "activity.economy"):
             return
         guild = _guild(interaction)
+        if estado.value == "paid":
+            details = await self.service.get_settlement_details(
+                guild.id, liquidacion
+            )
+            if details is not None:
+                unpaid = [
+                    item
+                    for item in details["payouts"]
+                    if item["status"] == "unpaid"
+                ]
+                if (
+                    len(unpaid) == 1
+                    and unpaid[0]["discord_user_id"] == miembro.id
+                ):
+                    await interaction.response.send_message(
+                        f"**{miembro.display_name}** es el último pago pendiente. "
+                        f"Al confirmarlo, la cuenta #{liquidacion} se cerrará y sus "
+                        "actividades se archivarán.",
+                        view=FinalPayoutConfirmationView(
+                            self,
+                            liquidacion,
+                            [miembro.id],
+                            interaction.user.id,
+                        ),
+                        ephemeral=True,
+                    )
+                    return
         await interaction.response.defer(ephemeral=True)
         try:
             result = await self.service.set_settlement_payout_status(
@@ -1219,6 +1530,137 @@ class ActivityCog(commands.Cog):
                 details_embed.set_footer(text=f"Listado {index}/{len(chunks)}")
                 await interaction.followup.send(embed=details_embed, ephemeral=True)
 
+    async def _request_payout_batch(
+        self,
+        interaction: discord.Interaction,
+        settlement_id: int,
+        target_user_ids: list[int],
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Usa esta opción dentro del servidor.", ephemeral=True
+            )
+            return
+        if not await self._authorized(interaction, "activity.economy"):
+            await interaction.response.send_message(
+                "Ya no tienes permiso para actualizar pagos.", ephemeral=True
+            )
+            return
+        selected_ids = set(target_user_ids)
+        if not selected_ids:
+            await interaction.response.send_message(
+                "Selecciona al menos un miembro.", ephemeral=True
+            )
+            return
+        details = await self.service.get_settlement_details(
+            interaction.guild.id, settlement_id
+        )
+        if details is None or details["settlement"].status != "open":
+            await interaction.response.send_message(
+                "La cuenta ya no está abierta o no existe.", ephemeral=True
+            )
+            return
+        unpaid_ids = {
+            item["discord_user_id"]
+            for item in details["payouts"]
+            if item["status"] == "unpaid"
+        }
+        if not selected_ids.issubset(unpaid_ids):
+            await interaction.response.send_message(
+                "La selección incluye miembros sin pago pendiente. No se guardó ningún cambio.",
+                ephemeral=True,
+            )
+            return
+        if selected_ids == unpaid_ids:
+            await interaction.response.defer(ephemeral=True)
+            await interaction.edit_original_response(view=None)
+            await interaction.followup.send(
+                f"Esta selección completa todos los pagos pendientes de la cuenta "
+                f"#{settlement_id}. Al confirmar, la cuenta se cerrará y sus actividades "
+                "se archivarán. ¿Continuar?",
+                view=FinalPayoutConfirmationView(
+                    self,
+                    settlement_id,
+                    sorted(selected_ids),
+                    interaction.user.id,
+                ),
+                ephemeral=True,
+            )
+            return
+        await self._apply_payout_batch(
+            interaction, settlement_id, sorted(selected_ids)
+        )
+
+    async def _apply_payout_batch(
+        self,
+        interaction: discord.Interaction,
+        settlement_id: int,
+        target_user_ids: list[int],
+    ) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Usa esta opción dentro del servidor.", ephemeral=True
+            )
+            return
+        if not await self._authorized(interaction, "activity.economy"):
+            await interaction.response.send_message(
+                "Ya no tienes permiso para actualizar pagos.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        paid_count = 0
+        final_result: dict[str, object] | None = None
+        try:
+            for user_id in target_user_ids:
+                final_result = await self.service.set_settlement_payout_status(
+                    guild_id=interaction.guild.id,
+                    guild_name=interaction.guild.name,
+                    actor_user_id=interaction.user.id,
+                    settlement_id=settlement_id,
+                    target_user_id=user_id,
+                    status="paid",
+                )
+                paid_count += 1
+                if final_result["closed"]:
+                    break
+        except ValueError as error:
+            await interaction.edit_original_response(
+                content=(
+                    f"Se actualizaron {paid_count} pago(s) antes del error: {error}"
+                    if paid_count
+                    else str(error)
+                ),
+                view=None,
+            )
+            return
+
+        if final_result is not None and final_result["closed"]:
+            for activity_id in final_result["archived_activity_ids"]:
+                try:
+                    await self._refresh_activity_post(
+                        interaction.guild.id, activity_id
+                    )
+                except discord.HTTPException:
+                    logger.exception(
+                        "No se pudo actualizar el anuncio de la actividad #%s",
+                        activity_id,
+                    )
+            message = (
+                f"Se marcaron {paid_count} pago(s) como pagados. La cuenta "
+                f"#{settlement_id} quedó completa y las actividades se archivaron."
+            )
+        else:
+            progress = (
+                f"{final_result['paid_count']}/{final_result['total_count']}"
+                if final_result is not None
+                else "0"
+            )
+            message = (
+                f"Se marcaron {paid_count} pago(s) como pagados en la cuenta "
+                f"#{settlement_id}. Progreso: **{progress}**."
+            )
+        await interaction.edit_original_response(content=message, view=None)
+
     async def _apply_activity_state(
         self,
         interaction: discord.Interaction,
@@ -1278,7 +1720,7 @@ class ActivityCog(commands.Cog):
             motivo,
         )
 
-    @app_commands.command(name="actividad_inscritos", description="Muestra inscritos y lista de espera.")
+    @app_commands.command(name="actividad_inscritos", description="Muestra los participantes de una actividad.")
     @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     async def list_enrollments(
@@ -1354,6 +1796,37 @@ class ActivityCog(commands.Cog):
             return
         await interaction.response.send_message(
             f"Asistencia de {participante.mention} guardada: **{attendance.status}**.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="asistencia_lote",
+        description="Marca como presentes hasta 25 inscritos seleccionados.",
+    )
+    @app_commands.autocomplete(actividad=_autocomplete_activity)
+    @app_commands.guild_only()
+    async def mark_attendance_bulk(
+        self, interaction: discord.Interaction, actividad: int
+    ) -> None:
+        if not await self._deny_unless_authorized(
+            interaction, "activity.attendance", actividad
+        ):
+            return
+        guild = _guild(interaction)
+        entries = await self.service.list_enrollments(guild.id, actividad)
+        confirmed_count = sum(
+            1 for enrollment, _ in entries if enrollment.status == "confirmed"
+        )
+        if confirmed_count == 0:
+            await interaction.response.send_message(
+                "La actividad no tiene inscritos confirmados.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            f"Selecciona hasta 25 inscritos confirmados de la actividad #{actividad}. "
+            "Solo ellos quedarán marcados como **Asistió**; los demás no cambian. "
+            "Puedes repetir la acción para otro grupo.",
+            view=AttendanceBulkView(self, actividad, interaction.user.id),
             ephemeral=True,
         )
 
