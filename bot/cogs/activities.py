@@ -9,7 +9,7 @@ from sqlalchemy import select
 from bot.main_types import BotProtocol
 from bot.models import Activity, GuildMember
 from bot.permissions import has_permission
-from bot.services.activities import ACTIVITY_STATES, ActivityService
+from bot.services.activities import ActivityService
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +79,16 @@ def _format_utc(value: datetime) -> str:
     return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def _activity_status_label(status: str) -> str:
+    return {
+        "open": "Abierta",
+        "closed": "Cerrada · inscripciones cerradas",
+        "completed": "Finalizada",
+        "cancelled": "Cancelada",
+        "archived": "Archivada",
+    }.get(status, status)
+
+
 def _unix_timestamp(value: datetime) -> int:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
@@ -139,6 +149,14 @@ class ActivityRoleView(discord.ui.View):
                 view=self.cog._role_view(
                     self.activity_id, roles, is_open=activity.status == "open"
                 ),
+            )
+            selected_role = next(
+                (role["name"] for role in roles if role["slot_id"] == role_slot_id),
+                "rol",
+            )
+            await interaction.followup.send(
+                f"Tu inscripción ahora está en **{selected_role}**.",
+                ephemeral=True,
             )
         return callback
 
@@ -305,6 +323,9 @@ class ActivityCog(commands.Cog):
         embed.add_field(name="Categoría", value=activity.category, inline=True)
         embed.add_field(name="Inicio (UTC)", value=_format_utc(activity.starts_at), inline=True)
         embed.add_field(name="Ubicación", value=activity.location, inline=True)
+        embed.add_field(
+            name="Estado", value=_activity_status_label(activity.status), inline=True
+        )
         roles = await self.service.role_signup_overview(
             guild_id=guild_id, activity_id=activity.id
         )
@@ -474,7 +495,7 @@ class ActivityCog(commands.Cog):
             return
         lines = [
             f"**#{item.id} {item.title}** · {item.category} · "
-            f"{item.status} · {_format_utc(item.starts_at)}"
+            f"{_activity_status_label(item.status)} · {_format_utc(item.starts_at)}"
             for item in activities
         ]
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
@@ -519,8 +540,8 @@ class ActivityCog(commands.Cog):
             await interaction.response.send_message("No hay resultados.", ephemeral=True)
             return
         lines = [
-            f"**#{item.id} {item.title}** · {item.category} · {item.status} · "
-            f"{_format_utc(item.starts_at)}"
+            f"**#{item.id} {item.title}** · {item.category} · "
+            f"{_activity_status_label(item.status)} · {_format_utc(item.starts_at)}"
             for item in activities
         ]
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
@@ -547,17 +568,8 @@ class ActivityCog(commands.Cog):
             ephemeral=True,
         )
 
-    @app_commands.command(name="actividad_estado", description="Cambia el estado de una actividad.")
-    @app_commands.autocomplete(activity_id=_autocomplete_activity)
-    @app_commands.guild_only()
-    @app_commands.choices(
-        state=[app_commands.Choice(name=state, value=state) for state in ACTIVITY_STATES]
-    )
-    async def change_state(
-        self,
-        interaction: discord.Interaction,
-        activity_id: int,
-        state: app_commands.Choice[str],
+        async def _apply_activity_state(
+        self, interaction: discord.Interaction, activity_id: int, new_state: str,
         reason: str = "",
     ) -> None:
         if not await self._deny_unless_authorized(
@@ -565,26 +577,72 @@ class ActivityCog(commands.Cog):
         ):
             return
         guild = _guild(interaction)
+        await interaction.response.defer(ephemeral=True)
         try:
             activity = await self.service.change_activity_state(
                 guild_id=guild.id,
                 guild_name=guild.name,
                 actor_user_id=interaction.user.id,
                 activity_id=activity_id,
-                new_state=state.value,
+                new_state=new_state,
                 reason=reason,
             )
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
+            await self._refresh_activity_post(guild.id, activity_id)
+        except (ValueError, discord.HTTPException) as error:
+            await interaction.followup.send(str(error), ephemeral=True)
             return
-        await self._refresh_activity_post(guild.id, activity_id)
-        await interaction.response.send_message(
-            f"La actividad #{activity.id} ahora está en estado **{activity.status}**."
-            + (f" Motivo: {reason}" if reason else ""),
+        await interaction.followup.send(
+            f"Actividad #{activity.id}: **{_activity_status_label(activity.status)}**.",
             ephemeral=True,
         )
 
-    @app_commands.command(name="cancelar_inscripcion", description="Cancela tu inscripción.")
+    @app_commands.command(
+        name="actividad_cerrar",
+        description="Cierra las inscripciones aunque aún queden cupos libres.",
+    )
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
+    @app_commands.guild_only()
+    async def close_activity(
+        self, interaction: discord.Interaction, activity_id: int
+    ) -> None:
+        await self._apply_activity_state(interaction, activity_id, "closed")
+
+    @app_commands.command(
+        name="actividad_finalizar",
+        description="Marca la actividad cerrada como finalizada.",
+    )
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
+    @app_commands.guild_only()
+    async def finish_activity(
+        self, interaction: discord.Interaction, activity_id: int
+    ) -> None:
+        await self._apply_activity_state(interaction, activity_id, "completed")
+
+    @app_commands.command(
+        name="actividad_cancelar",
+        description="Cancela una actividad abierta o cerrada.",
+    )
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
+    @app_commands.guild_only()
+    async def cancel_activity(
+        self, interaction: discord.Interaction, activity_id: int, motivo: str
+    ) -> None:
+        await self._apply_activity_state(
+            interaction, activity_id, "cancelled", motivo
+        )
+
+    @app_commands.command(
+        name="actividad_archivar",
+        description="Archiva una actividad finalizada.",
+    )
+    @app_commands.autocomplete(activity_id=_autocomplete_activity)
+    @app_commands.guild_only()
+    async def archive_activity(
+        self, interaction: discord.Interaction, activity_id: int
+    ) -> None:
+        await self._apply_activity_state(interaction, activity_id, "archived")
+
+@app_commands.command(name="cancelar_inscripcion", description="Cancela tu inscripción.")
     @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     async def cancel_enrollment(
