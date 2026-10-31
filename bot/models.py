@@ -106,6 +106,51 @@ class GameRole(Base):
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
 
+class ActivityComposition(Base):
+    __tablename__ = "activity_compositions"
+    __table_args__ = (
+        UniqueConstraint(
+            "guild_id", "normalized_name", name="uq_activity_composition_guild_name"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    guild_id: Mapped[int] = mapped_column(
+        ForeignKey("guilds.discord_guild_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    created_by_member_id: Mapped[int] = mapped_column(
+        ForeignKey("guild_members.id"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ActivityCompositionRole(Base):
+    __tablename__ = "activity_composition_roles"
+    __table_args__ = (
+        UniqueConstraint(
+            "composition_id", "game_role_id", name="uq_composition_game_role"
+        ),
+        CheckConstraint(
+            "capacity > 0 AND capacity <= 25", name="ck_composition_role_capacity"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    composition_id: Mapped[int] = mapped_column(
+        ForeignKey("activity_compositions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    game_role_id: Mapped[int] = mapped_column(
+        ForeignKey("game_roles.id", ondelete="RESTRICT"), nullable=False
+    )
+    capacity: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class Activity(Base):
     __tablename__ = "activities"
     __table_args__ = (
