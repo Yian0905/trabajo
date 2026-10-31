@@ -223,7 +223,7 @@ class RoleSignupOperations(ServiceBase):
                 )
             )
             if existing is not None and existing.status in ("confirmed", "waitlisted"):
-                if existing.role_slot_id == role_slot_id:
+                if existing.role_slot_id == role_slot_id and existing.status == "confirmed":
                     raise ValueError("Ya elegiste ese rol.")
                 attended = await session.scalar(
                     select(Attendance.id).where(
