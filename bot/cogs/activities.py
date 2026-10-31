@@ -905,7 +905,7 @@ class ActivityCog(commands.Cog):
                 guild_id=guild.id,
                 guild_name=guild.name,
                 actor_user_id=interaction.user.id,
-                actividad=actividad,
+                activity_id=actividad,
                 amount=importe,
             )
         except ValueError as error:
