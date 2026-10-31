@@ -180,7 +180,7 @@ class ActivityCog(commands.Cog):
         )
         return False
 
-        @app_commands.command(name="actividad_crear", description="Crea y publica una actividad.")
+    @app_commands.command(name="actividad_crear", description="Crea y publica una actividad.")
     @app_commands.guild_only()
     @app_commands.choices(
         categoria=[
@@ -266,11 +266,28 @@ class ActivityCog(commands.Cog):
             guild_id=guild_id, activity_id=activity.id
         )
         if roles:
+            lines = []
             for role in roles:
                 users = role["user_ids"]
+                names = ", ".join(f"<@{uid}>" for uid in users[:5]) or "Sin miembros"
+                if len(users) > 5:
+                    names += f" y {len(users) - 5} más"
+                lines.append(
+                    f"**{role['name']} {len(users)}/{role['capacity']}** · {names}"
+                )
+            chunks = []
+            current = ""
+            for line in lines:
+                if current and len(current) + len(line) + 1 > 900:
+                    chunks.append(current)
+                    current = ""
+                current = f"{current}\n{line}".strip()
+            if current:
+                chunks.append(current)
+            for index, chunk in enumerate(chunks, start=1):
                 embed.add_field(
-                    name=f"{role['name']} · {len(users)}/{role['capacity']}",
-                    value=", ".join(f"<@{uid}>" for uid in users) or "Sin miembros",
+                    name="Roles requeridos" if len(chunks) == 1 else f"Roles requeridos · {index}",
+                    value=chunk,
                     inline=False,
                 )
             embed.add_field(
@@ -400,7 +417,7 @@ class ActivityCog(commands.Cog):
             f"Se quitó **{rol}** de la actividad #{actividad_id}.", ephemeral=True
         )
 
-@app_commands.command(name="actividades", description="Muestra actividades recientes.")
+    @app_commands.command(name="actividades", description="Muestra actividades recientes.")
     @app_commands.guild_only()
     async def list_activities(self, interaction: discord.Interaction) -> None:
         guild = _guild(interaction)
@@ -537,6 +554,7 @@ class ActivityCog(commands.Cog):
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
             return
+        await self._refresh_activity_post(guild.id, activity_id)
         message = f"Cancelaste tu inscripción en la actividad #{activity_id}."
         if promoted_user_id:
             message += f" <@{promoted_user_id}> recibió la plaza liberada."
