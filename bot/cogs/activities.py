@@ -637,6 +637,9 @@ class ActivityCog(commands.Cog):
             return
         guild = _guild(interaction)
         try:
+            arrived_at = _parse_datetime(llegada) if llegada else None
+            if status.value == "present" and arrived_at is None:
+                arrived_at = datetime.now(timezone.utc)
             attendance = await self.service.mark_attendance(
                 guild_id=guild.id,
                 guild_name=guild.name,
@@ -644,7 +647,7 @@ class ActivityCog(commands.Cog):
                 activity_id=activity_id,
                 target_user_id=participante.id,
                 status=status.value,
-                arrived_at=_parse_datetime(llegada) if llegada else None,
+                arrived_at=arrived_at,
                 left_at=_parse_datetime(salida) if salida else None,
                 notes=notas,
             )
