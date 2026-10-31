@@ -182,6 +182,141 @@ class ReportingOperations(ServiceBase):
                 "net_silver": actual_income - (expenses or 0),
             }
 
+    async def silver_distribution_report(
+        self,
+        guild_id: int,
+        start_at: datetime,
+        end_at: datetime,
+        guild_percent: int,
+    ) -> dict[str, object]:
+        from bot.services.records import _TOTAL_SILVER_DESCRIPTION
+
+        async with self.sessions() as session:
+            activities = list(
+                await session.scalars(
+                    select(Activity)
+                    .where(
+                        Activity.guild_id == guild_id,
+                        Activity.starts_at >= start_at,
+                        Activity.starts_at < end_at,
+                        Activity.status.in_(("completed", "archived")),
+                    )
+                    .order_by(Activity.starts_at, Activity.id)
+                )
+            )
+            participant_totals: dict[int, dict[str, int]] = {}
+            activity_reports: list[dict[str, object]] = []
+            totals: dict[str, object] = {
+                "activities": activity_reports,
+                "participants": participant_totals,
+                "gross_silver": 0,
+                "guild_silver": 0,
+                "distributed_silver": 0,
+                "unassigned_silver": 0,
+                "missing_silver": [],
+            }
+
+            for activity in activities:
+                total_record = await session.scalar(
+                    select(ActivityCashFlow)
+                    .where(
+                        ActivityCashFlow.activity_id == activity.id,
+                        ActivityCashFlow.kind == "income",
+                        ActivityCashFlow.description == _TOTAL_SILVER_DESCRIPTION,
+                    )
+                    .order_by(ActivityCashFlow.id)
+                    .limit(1)
+                )
+                if total_record is not None:
+                    gross_silver = total_record.amount
+                    has_silver = True
+                else:
+                    legacy_income = await session.scalar(
+                        select(func.coalesce(func.sum(ActivityCashFlow.amount), 0)).where(
+                            ActivityCashFlow.activity_id == activity.id,
+                            ActivityCashFlow.kind == "income",
+                            ActivityCashFlow.description != _TOTAL_SILVER_DESCRIPTION,
+                        )
+                    )
+                    legacy_loot_silver = await session.scalar(
+                        select(func.coalesce(func.sum(ActivityLoot.actual_silver), 0)).where(
+                            ActivityLoot.activity_id == activity.id,
+                            ActivityLoot.actual_silver.is_not(None),
+                        )
+                    )
+                    legacy_income_count = await session.scalar(
+                        select(func.count(ActivityCashFlow.id)).where(
+                            ActivityCashFlow.activity_id == activity.id,
+                            ActivityCashFlow.kind == "income",
+                            ActivityCashFlow.description != _TOTAL_SILVER_DESCRIPTION,
+                        )
+                    )
+                    legacy_loot_count = await session.scalar(
+                        select(func.count(ActivityLoot.id)).where(
+                            ActivityLoot.activity_id == activity.id,
+                            ActivityLoot.actual_silver.is_not(None),
+                        )
+                    )
+                    gross_silver = int(legacy_income or 0) + int(legacy_loot_silver or 0)
+                    has_silver = bool(legacy_income_count or legacy_loot_count)
+
+                attendee_ids = list(
+                    await session.scalars(
+                        select(GuildMember.discord_user_id)
+                        .join(Enrollment, Enrollment.guild_member_id == GuildMember.id)
+                        .join(Attendance, Attendance.enrollment_id == Enrollment.id)
+                        .where(
+                            Enrollment.activity_id == activity.id,
+                            Attendance.status == "present",
+                        )
+                        .distinct()
+                        .order_by(GuildMember.discord_user_id)
+                    )
+                )
+                guild_silver = gross_silver * guild_percent // 100
+                distributable = gross_silver - guild_silver
+                payouts: dict[int, int] = {}
+                if attendee_ids:
+                    base_share, remainder = divmod(distributable, len(attendee_ids))
+                    for index, user_id in enumerate(attendee_ids):
+                        share = base_share + (1 if index < remainder else 0)
+                        payouts[user_id] = share
+                        participant = participant_totals.setdefault(
+                            user_id, {"activities": 0, "silver": 0}
+                        )
+                        participant["activities"] += 1
+                        participant["silver"] += share
+                else:
+                    totals["unassigned_silver"] = (
+                        int(totals["unassigned_silver"]) + distributable
+                    )
+
+                totals["gross_silver"] = int(totals["gross_silver"]) + gross_silver
+                totals["guild_silver"] = int(totals["guild_silver"]) + guild_silver
+                if attendee_ids:
+                    totals["distributed_silver"] = (
+                        int(totals["distributed_silver"]) + distributable
+                    )
+                if not has_silver:
+                    totals["missing_silver"].append(
+                        {"id": activity.id, "title": activity.title}
+                    )
+                activity_reports.append(
+                    {
+                        "id": activity.id,
+                        "title": activity.title,
+                        "starts_at": activity.starts_at,
+                        "gross_silver": gross_silver,
+                        "guild_silver": guild_silver,
+                        "distributed_silver": distributable if attendee_ids else 0,
+                        "attendee_ids": attendee_ids,
+                        "payouts": payouts,
+                        "has_silver": has_silver,
+                    }
+                )
+
+            return totals
+
     async def get_audit_entries(
         self, guild_id: int, activity_id: int, limit: int = 10
     ) -> list[AuditLog]:
