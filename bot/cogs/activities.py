@@ -546,27 +546,141 @@ class ActivityCog(commands.Cog):
         ]
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
-    @app_commands.command(name="informe_semanal", description="Genera un resumen de los últimos siete días.")
+    @app_commands.command(
+        name="informe_semanal",
+        description="Calcula el Silver y reparto de actividades finalizadas en un periodo UTC.",
+    )
+    @app_commands.describe(
+        desde="Inicio UTC, por ejemplo 2026-10-26 00:00. Si se omite, usa el lunes de esta semana.",
+        hasta="Fin UTC inclusivo, por ejemplo 2026-11-01 23:59. Si se omite, usa el domingo de esta semana.",
+        porcentaje_gremio="Porcentaje opcional que se retiene para el gremio (0 a 100).",
+    )
     @app_commands.guild_only()
-    async def weekly_report(self, interaction: discord.Interaction) -> None:
+    async def weekly_report(
+        self,
+        interaction: discord.Interaction,
+        desde: str | None = None,
+        hasta: str | None = None,
+        porcentaje_gremio: app_commands.Range[int, 0, 100] = 0,
+    ) -> None:
         if not await self._deny_unless_authorized(interaction, "activity.economy"):
             return
         guild = _guild(interaction)
-        end_at = datetime.now(timezone.utc)
-        start_at = end_at - timedelta(days=7)
-        report = await self.service.weekly_report(guild.id, start_at, end_at)
-        await interaction.response.send_message(
-            f"**Informe semanal UTC · {start_at:%d/%m %H:%M} a "
-            f"{end_at:%d/%m %H:%M}**\n"
-            f"Actividades: {report['activities']} "
-            f"(finalizadas: {report['completed']})\n"
-            f"Asistencias: {report['present']} · Ausencias: {report['absent']} "
-            f"· Justificadas: {report['excused']}\n"
-            f"Botín estimado: {report['estimated_silver']:,} Silver · "
-            f"Ingresos reales: {report['actual_income']:,} · "
-            f"Gastos: {report['expenses']:,} · Neto: {report['net_silver']:,} Silver",
-            ephemeral=True,
+        if (desde is None) != (hasta is None):
+            await interaction.response.send_message(
+                "Indica tanto 'desde' como 'hasta', o deja ambos vacíos para usar la semana UTC actual.",
+                ephemeral=True,
+            )
+            return
+        try:
+            if desde is not None and hasta is not None:
+                start_at = _parse_datetime(desde)
+                end_inclusive = _parse_datetime(hasta)
+                if start_at > end_inclusive:
+                    raise ValueError("La fecha inicial debe ser anterior o igual a la final.")
+                end_at = end_inclusive + timedelta(minutes=1)
+            else:
+                now = datetime.now(timezone.utc)
+                start_at = now.replace(hour=0, minute=0, second=0, microsecond=0)
+                start_at -= timedelta(days=start_at.weekday())
+                end_at = start_at + timedelta(days=7)
+                end_inclusive = end_at - timedelta(minutes=1)
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        report = await self.service.silver_distribution_report(
+            guild.id, start_at, end_at, porcentaje_gremio
         )
+        activity_reports = report["activities"]
+        participants = report["participants"]
+        user_ids = set(participants)
+        for activity_report in activity_reports:
+            user_ids.update(activity_report["attendee_ids"])
+
+        names: dict[int, str] = {}
+        for user_id in user_ids:
+            member = guild.get_member(user_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(user_id)
+                except discord.HTTPException:
+                    member = None
+            names[user_id] = member.display_name if member is not None else f"<@{user_id}>"
+
+        gross = report["gross_silver"]
+        guild_silver = report["guild_silver"]
+        distributed = report["distributed_silver"]
+        unassigned = report["unassigned_silver"]
+        summary = (
+            f"**Informe Silver UTC · {start_at:%Y-%m-%d %H:%M} a "
+            f"{end_inclusive:%Y-%m-%d %H:%M}**\n"
+            f"Actividades finalizadas: {len(activity_reports)} · "
+            f"Silver total: **{gross:,}**\n"
+            f"Gremio ({porcentaje_gremio}%): **{guild_silver:,}** · "
+            f"Repartido: **{distributed:,}** · "
+            f"Sin repartir: **{unassigned:,}** · "
+            f"Sin Silver registrado: **{len(report['missing_silver'])}**"
+        )
+        await interaction.followup.send(summary, ephemeral=True)
+
+        lines: list[str] = []
+        for item in activity_reports:
+            if not item["has_silver"]:
+                lines.append(f"⚠️ #{item['id']} {item['title']}: falta registrar el Silver.")
+                continue
+            if not item["attendee_ids"]:
+                lines.append(
+                    f"#{item['id']} {item['title']}: {item['gross_silver']:,} Silver; "
+                    f"sin asistencia marcada, queda sin repartir."
+                )
+                continue
+            shares = ", ".join(
+                f"{names[user_id]} {amount:,}"
+                for user_id, amount in item["payouts"].items()
+            )
+            lines.append(
+                f"#{item['id']} {item['title']}: total {item['gross_silver']:,}; "
+                f"gremio {item['guild_silver']:,}; dividido entre "
+                f"{len(item['attendee_ids'])}: {shares} Silver."
+            )
+        lines.append("\n**Acumulado por miembro (asistencias · Silver):**")
+        if participants:
+            lines.extend(
+                f"{names[user_id]} ({data['activities']}) — {data['silver']:,} Silver"
+                for user_id, data in sorted(
+                    participants.items(),
+                    key=lambda entry: (-entry[1]["silver"], names[entry[0]].casefold()),
+                )
+            )
+        else:
+            lines.append("No hay asistencias marcadas como asistió en el periodo.")
+
+        wrapped_lines: list[str] = []
+        for line in lines:
+            remaining = line
+            while len(remaining) > 1700:
+                split_at = remaining.rfind(", ", 0, 1700)
+                if split_at < 1:
+                    split_at = 1700
+                wrapped_lines.append(remaining[:split_at])
+                remaining = remaining[split_at:].lstrip(", ")
+            wrapped_lines.append(remaining)
+
+        chunks: list[str] = []
+        current = ""
+        for line in wrapped_lines:
+            candidate = f"{current}\n{line}" if current else line
+            if len(candidate) > 1800 and current:
+                chunks.append(current)
+                current = line
+            else:
+                current = candidate
+        if current:
+            chunks.append(current)
+        for chunk in chunks:
+            await interaction.followup.send(chunk, ephemeral=True)
 
     async def _apply_activity_state(
         self,
@@ -627,7 +741,7 @@ class ActivityCog(commands.Cog):
             motivo,
         )
 
-@app_commands.command(name="cancelar_inscripcion", description="Cancela tu inscripción.")
+    @app_commands.command(name="cancelar_inscripcion", description="Cancela tu inscripción.")
     @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
     async def cancel_enrollment(
@@ -769,178 +883,36 @@ class ActivityCog(commands.Cog):
             ephemeral=True,
         )
 
-    @app_commands.command(name="ubicacion_crear", description="Registra una ubicación de almacenamiento.")
-    @app_commands.guild_only()
-    async def create_location(
-        self,
-        interaction: discord.Interaction,
-        nombre: str,
-        descripcion: str = "",
-        banco_id: int | None = None,
-    ) -> None:
-        if not await self._deny_unless_authorized(interaction, "activity.storage"):
-            return
-        guild = _guild(interaction)
-        try:
-            location = await self.service.create_storage_location(
-                guild_id=guild.id,
-                guild_name=guild.name,
-                actor_user_id=interaction.user.id,
-                name=nombre,
-                description=descripcion,
-                bank_id=banco_id,
-            )
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
-            return
-        await interaction.response.send_message(
-            f"Ubicación **{location.name}** registrada con ID `{location.id}`.",
-            ephemeral=True,
-        )
-
-    @app_commands.command(name="banco_crear", description="Registra un banco lógico del gremio.")
-    @app_commands.guild_only()
-    async def create_bank(
-        self,
-        interaction: discord.Interaction,
-        nombre: str,
-        encargado: discord.Member | None = None,
-    ) -> None:
-        if not await self._deny_unless_authorized(interaction, "activity.storage"):
-            return
-        guild = _guild(interaction)
-        try:
-            bank = await self.service.create_bank(
-                guild_id=guild.id,
-                guild_name=guild.name,
-                actor_user_id=interaction.user.id,
-                name=nombre,
-                manager_user_id=encargado.id if encargado else None,
-            )
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
-            return
-        await interaction.response.send_message(
-            f"Banco **{bank.name}** registrado con ID `{bank.id}`.",
-            ephemeral=True,
-        )
-
-    @app_commands.command(name="actividad_botin", description="Registra un objeto obtenido en una actividad.")
-    @app_commands.autocomplete(activity_id=_autocomplete_activity)
-    @app_commands.guild_only()
-    async def add_loot(
-        self,
-        interaction: discord.Interaction,
-        activity_id: int,
-        objeto: str,
-        cantidad: app_commands.Range[int, 1, 1_000_000],
-        valor_estimado_unitario: app_commands.Range[int, 0, 2_000_000_000] | None = None,
-        silver_real_recibido: app_commands.Range[int, 0, 2_000_000_000] | None = None,
-        ubicacion_id: int | None = None,
-    ) -> None:
-        if not await self._deny_unless_authorized(
-            interaction, "activity.results", activity_id
-        ):
-            return
-        guild = _guild(interaction)
-        try:
-            loot = await self.service.add_loot(
-                guild_id=guild.id,
-                guild_name=guild.name,
-                actor_user_id=interaction.user.id,
-                activity_id=activity_id,
-                item_name=objeto,
-                quantity=cantidad,
-                estimated_unit_silver=valor_estimado_unitario,
-                actual_silver=silver_real_recibido,
-                location_id=ubicacion_id,
-            )
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
-            return
-        silver_label = (
-            f" Silver real recibido: {loot.actual_silver:,}."
-            if loot.actual_silver is not None
-            else ""
-        )
-        await interaction.response.send_message(
-            f"Registrado: {loot.quantity} × **{loot.item_name}**."
-            f"{silver_label} El valor estimado no se cuenta como ingreso.",
-            ephemeral=True,
-        )
-
     @app_commands.command(
         name="actividad_silver",
-        description="Registra un ingreso o gasto real de la actividad finalizada.",
+        description="Registra o corrige el Silver total obtenido en una actividad finalizada.",
     )
-    @app_commands.autocomplete(activity_id=_autocomplete_activity)
+    @app_commands.autocomplete(actividad=_autocomplete_activity)
     @app_commands.guild_only()
-    @app_commands.choices(
-        tipo=[
-            app_commands.Choice(name="Ingreso", value="income"),
-            app_commands.Choice(name="Gasto", value="expense"),
-        ]
-    )
-    async def record_cash_flow(
+    async def record_activity_silver(
         self,
         interaction: discord.Interaction,
-        activity_id: int,
-        tipo: app_commands.Choice[str],
+        actividad: int,
         importe: app_commands.Range[int, 1, 2_000_000_000],
-        descripcion: str,
     ) -> None:
         if not await self._deny_unless_authorized(
-            interaction, "activity.economy", activity_id
+            interaction, "activity.economy", actividad
         ):
             return
         guild = _guild(interaction)
         try:
-            cash_flow = await self.service.record_cash_flow(
+            await self.service.record_activity_silver(
                 guild_id=guild.id,
                 guild_name=guild.name,
                 actor_user_id=interaction.user.id,
-                activity_id=activity_id,
-                kind=tipo.value,
+                activity_id=actividad,
                 amount=importe,
-                description=descripcion,
-            )
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
-            return
-        label = "Ingreso" if cash_flow.kind == "income" else "Gasto"
-        await interaction.response.send_message(
-            f"{label} de {cash_flow.amount:,} Silver registrado para #{activity_id}.",
-            ephemeral=True,
-        )
-
-    @app_commands.command(name="botin_mover", description="Registra depósito, traslado o retiro de botín.")
-    @app_commands.guild_only()
-    async def move_loot(
-        self,
-        interaction: discord.Interaction,
-        botin_id: int,
-        cantidad: app_commands.Range[int, 1, 1_000_000],
-        origen_id: int | None = None,
-        destino_id: int | None = None,
-    ) -> None:
-        if not await self._deny_unless_authorized(interaction, "activity.storage"):
-            return
-        guild = _guild(interaction)
-        try:
-            movement = await self.service.move_loot(
-                guild_id=guild.id,
-                guild_name=guild.name,
-                actor_user_id=interaction.user.id,
-                loot_id=botin_id,
-                quantity=cantidad,
-                from_location_id=origen_id,
-                to_location_id=destino_id,
             )
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
             return
         await interaction.response.send_message(
-            f"Movimiento registrado: {movement.movement_type}, {movement.quantity} unidades.",
+            f"Silver total de la actividad #{actividad} guardado: **{importe:,}**.",
             ephemeral=True,
         )
 
