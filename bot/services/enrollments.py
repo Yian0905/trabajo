@@ -460,6 +460,117 @@ class EnrollmentOperations(ServiceBase):
             )
             return attendance
 
+    async def mark_attendance_present_bulk(
+        self,
+        *,
+        guild_id: int,
+        guild_name: str,
+        actor_user_id: int,
+        activity_id: int,
+        target_user_ids: list[int],
+    ) -> int:
+        user_ids = list(dict.fromkeys(target_user_ids))
+        if not user_ids:
+            raise ValueError("Selecciona al menos un participante.")
+        now = datetime.now(timezone.utc)
+        async with self.sessions() as session, session.begin():
+            actor = await self._ensure_member(
+                session, guild_id, guild_name, actor_user_id
+            )
+            active_settlement = await session.scalar(
+                select(SilverSettlementActivity.id)
+                .join(
+                    SilverSettlement,
+                    SilverSettlementActivity.settlement_id == SilverSettlement.id,
+                )
+                .where(
+                    SilverSettlementActivity.activity_id == activity_id,
+                    SilverSettlement.status.in_(("open", "closed")),
+                )
+                .limit(1)
+            )
+            if active_settlement is not None:
+                raise ValueError(
+                    "Esta actividad pertenece a una cuenta de pagos. "
+                    "Cancela la cuenta antes de cambiar la asistencia."
+                )
+            rows = list(
+                (
+                    await session.execute(
+                        select(Enrollment, GuildMember.discord_user_id)
+                        .join(Activity, Enrollment.activity_id == Activity.id)
+                        .join(
+                            GuildMember,
+                            Enrollment.guild_member_id == GuildMember.id,
+                        )
+                        .where(
+                            Activity.guild_id == guild_id,
+                            Activity.id == activity_id,
+                            Enrollment.status == "confirmed",
+                            GuildMember.discord_user_id.in_(user_ids),
+                        )
+                    )
+                ).all()
+            )
+            found_user_ids = {user_id for _, user_id in rows}
+            missing_user_ids = set(user_ids) - found_user_ids
+            if missing_user_ids:
+                raise ValueError(
+                    "Solo puedes marcar inscritos con plaza confirmada. "
+                    "Revisa la selección; no se guardó ningún cambio."
+                )
+
+            for enrollment, user_id in rows:
+                attendance = await session.scalar(
+                    select(Attendance).where(
+                        Attendance.enrollment_id == enrollment.id
+                    )
+                )
+                before = (
+                    _snapshot(
+                        status=attendance.status,
+                        arrived_at=attendance.arrived_at,
+                        left_at=attendance.left_at,
+                        notes=attendance.notes,
+                    )
+                    if attendance is not None
+                    else None
+                )
+                if attendance is None:
+                    attendance = Attendance(
+                        enrollment_id=enrollment.id,
+                        status="present",
+                        arrived_at=now,
+                        recorded_by_member_id=actor.id,
+                        notes="Marcado en bloque",
+                    )
+                    session.add(attendance)
+                    await session.flush()
+                else:
+                    attendance.status = "present"
+                    if attendance.arrived_at is None:
+                        attendance.arrived_at = now
+                    attendance.recorded_by_member_id = actor.id
+                await session.flush()
+                await self._audit(
+                    session,
+                    guild_id=guild_id,
+                    actor_id=actor.id,
+                    action="attendance.recorded",
+                    entity_type="attendance",
+                    entity_id=attendance.id,
+                    before=before,
+                    after=_snapshot(
+                        status="present",
+                        arrived_at=attendance.arrived_at,
+                        left_at=attendance.left_at,
+                        notes=attendance.notes,
+                        batch=True,
+                        target_user_id=user_id,
+                    ),
+                )
+            return len(rows)
+
     async def list_enrollments(self, guild_id: int, activity_id: int) -> list[tuple[Enrollment, int]]:
         async with self.sessions() as session:
             result = await session.execute(
