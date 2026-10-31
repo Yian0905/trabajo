@@ -91,6 +91,21 @@ class RoleBinding(Base):
     permission_code: Mapped[str] = mapped_column(String(40), nullable=False)
 
 
+class GameRole(Base):
+    __tablename__ = "game_roles"
+    __table_args__ = (
+        UniqueConstraint("guild_id", "normalized_name", name="uq_game_role_guild_name"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    guild_id: Mapped[int] = mapped_column(
+        ForeignKey("guilds.discord_guild_id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(40), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(40), nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
 class Activity(Base):
     __tablename__ = "activities"
     __table_args__ = (
@@ -140,6 +155,23 @@ class Activity(Base):
     )
 
 
+class ActivityRoleSlot(Base):
+    __tablename__ = "activity_role_slots"
+    __table_args__ = (
+        UniqueConstraint("activity_id", "game_role_id", name="uq_activity_game_role"),
+        CheckConstraint("capacity > 0 AND capacity <= 25", name="ck_role_slot_capacity"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    activity_id: Mapped[int] = mapped_column(
+        ForeignKey("activities.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    game_role_id: Mapped[int] = mapped_column(
+        ForeignKey("game_roles.id", ondelete="RESTRICT"), nullable=False
+    )
+    capacity: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class Enrollment(Base):
     __tablename__ = "enrollments"
     __table_args__ = (
@@ -162,6 +194,9 @@ class Enrollment(Base):
         ForeignKey("guild_members.id"), nullable=False, index=True
     )
     character_id: Mapped[int | None] = mapped_column(ForeignKey("characters.id"), nullable=True)
+    role_slot_id: Mapped[int | None] = mapped_column(
+        ForeignKey("activity_role_slots.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     status: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     queue_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
     requested_at: Mapped[datetime] = mapped_column(

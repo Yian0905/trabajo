@@ -30,7 +30,7 @@ class ActivityOperations(ServiceBase):
         if capacity is not None and capacity < 1:
             raise ValueError("El cupo debe ser mayor que cero.")
         if starts_at.tzinfo is None or starts_at.utcoffset() is None:
-            raise ValueError("La fecha debe incluir zona horaria, por ejemplo -05:00 o Z.")
+            starts_at = starts_at.replace(tzinfo=timezone.utc)
         starts_at = starts_at.astimezone(timezone.utc)
 
         async with self.sessions() as session, session.begin():

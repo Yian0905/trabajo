@@ -1,6 +1,6 @@
 # Bot de actividades para Albion Online
 
-Bot de Discord modular para gestionar actividades del gremio. En esta primera etapa incluye actividades, inscripciones, lista de espera, asistencia, resultados, botín, ubicaciones, movimientos de almacenamiento y auditoría. Los datos se ingresan manualmente; no hay integración automática con Albion Online.
+Bot de Discord modular para gestionar actividades del gremio con cupos por rol. Incluye asistencia, resultados, botín, ubicaciones, movimientos de almacenamiento y auditoría. Los datos se ingresan manualmente; no hay integración automática con Albion Online.
 
 ## Requisitos
 
@@ -37,17 +37,17 @@ Por defecto, solo administradores de Discord pueden crear actividades, registrar
 
 ## Comandos
 
-- `/actividad_crear`: crea y publica una actividad. La fecha debe incluir zona horaria, por ejemplo `2026-11-01T19:30:00-05:00`.
+- `/actividad_crear`: crea y publica una actividad. El inicio se escribe en UTC como `2026-11-01 18` o `2026-11-01 18:30`; si omites los minutos, se asumen `:00`. La ubicación se elige entre Bridgewatch, Thetford, Martlock, Caerleon, Lymhurst y Fort Sterling. Después, configura los cupos con `/actividad_rol_agregar`.
 - `/actividades`, `/actividad_buscar`, `/actividad_inscritos`: consulta e historial por fecha, categoría, líder o participante.
-- `/inscribirme`, `/cancelar_inscripcion`: gestiona la plaza del usuario. Si se libera un cupo, se promociona al siguiente en espera.
-- `/inscripcion_gestionar`: permite al líder o a un rol autorizado confirmar/rechazar inscripciones y asociar el personaje.
+- Los botones de cada actividad permiten unirse a un rol de juego. Cada botón muestra los cupos usados y disponibles, y el anuncio muestra los miembros de Discord inscritos. `/cancelar_inscripcion` cancela tu plaza.
+- `/rol_juego_crear` y `/rol_juego_eliminar`: mantienen la lista de roles del juego. Los roles usados por actividades activas deben quitarse de esas actividades antes de eliminarlos.
 - `/actividad_estado`: cambia el estado respetando las transiciones válidas.
-- `/asistencia`: registra asistencia, ausencia o justificación; llegada/salida usan fecha ISO 8601 con zona horaria.
+- `/asistencia`: registra asistencia, ausencia o justificación; la llegada se registra con la hora UTC actual al marcar asistencia; la salida puede indicarse en formato `AAAA-MM-DD HH:mm`.
 - `/actividad_resultado`: registra el resumen al finalizar.
 - `/banco_crear`, `/ubicacion_crear`, `/actividad_botin`, `/botin_mover`: registra bancos, botín y movimientos físicos. Valor estimado y Silver real se mantienen separados.
 - `/actividad_silver`: registra ingresos y gastos reales una vez finalizada la actividad. No vuelvas a registrar aquí un ingreso ya capturado en `Silver real recibido` de un objeto. No crea pagos ni mueve saldo entre cuentas.
 - `/actividad_auditoria`: muestra cambios asociados a la actividad.
-- `/configurar_zona_horaria`: establece la zona IANA del servidor, por ejemplo `America/Bogota`; se usa en informes semanales.
+- Las fechas y horas de actividades e informes se muestran en UTC.
 
 Las correcciones quedan en auditoría. No se implementan todavía liquidaciones ni pagos: requieren definir y aprobar las reglas de elegibilidad y reparto antes de mover Silver.
 
