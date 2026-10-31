@@ -155,16 +155,19 @@ class EnrollmentOperations(ServiceBase):
                     .values(confirmed_count=Activity.confirmed_count - 1)
                     .execution_options(synchronize_session=False)
                 )
-                next_enrollment = await session.scalar(
-                    select(Enrollment)
-                    .where(
-                        Enrollment.activity_id == activity_id,
-                        Enrollment.status == "waitlisted",
+                next_enrollment = None
+                if enrollment.role_slot_id is not None and activity.status == "open":
+                    next_enrollment = await session.scalar(
+                        select(Enrollment)
+                        .where(
+                            Enrollment.activity_id == activity_id,
+                            Enrollment.role_slot_id == enrollment.role_slot_id,
+                            Enrollment.status == "waitlisted",
+                        )
+                        .order_by(Enrollment.id)
+                        .limit(1)
                     )
-                    .order_by(Enrollment.id)
-                    .limit(1)
-                )
-                if next_enrollment is not None and activity.status == "open":
+                if next_enrollment is not None:
                     reservation = await session.execute(
                         update(Activity)
                         .where(
