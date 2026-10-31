@@ -42,7 +42,7 @@ Por defecto, solo administradores de Discord pueden crear actividades, registrar
 - Los botones de cada actividad permiten unirse a un rol de juego. Cada botón muestra los cupos usados y disponibles, y el anuncio muestra los miembros de Discord inscritos. `/cancelar_inscripcion` cancela tu plaza.
 - `/rol_juego_crear` y `/rol_juego_eliminar`: mantienen la lista de roles del juego. Los roles usados por actividades activas deben quitarse de esas actividades antes de eliminarlos.
 - `/actividad_estado`: cambia el estado respetando las transiciones válidas.
-- `/asistencia`: registra asistencia, ausencia o justificación; llegada/salida usan fecha y hora UTC en el formato `AAAA-MM-DD HH:mm`.
+- `/asistencia`: registra asistencia, ausencia o justificación; la llegada se registra con la hora UTC actual al marcar asistencia; la salida puede indicarse en formato `AAAA-MM-DD HH:mm`.
 - `/actividad_resultado`: registra el resumen al finalizar.
 - `/banco_crear`, `/ubicacion_crear`, `/actividad_botin`, `/botin_mover`: registra bancos, botín y movimientos físicos. Valor estimado y Silver real se mantienen separados.
 - `/actividad_silver`: registra ingresos y gastos reales una vez finalizada la actividad. No vuelvas a registrar aquí un ingreso ya capturado en `Silver real recibido` de un objeto. No crea pagos ni mueve saldo entre cuentas.
