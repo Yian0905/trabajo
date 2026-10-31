@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import String, cast, or_, select, update
 
 from bot.models import Activity, ActivityResult, Enrollment
 from bot.services.common import ServiceBase, _snapshot
@@ -192,6 +192,22 @@ class ActivityOperations(ServiceBase):
                 before=before,
                 after=_snapshot(channel_id=channel_id, message_id=message_id),
             )
+
+    async def autocomplete_activities(
+        self, guild_id: int, current: str, limit: int = 25
+    ) -> list[Activity]:
+        query = select(Activity).where(Activity.guild_id == guild_id)
+        term = str(current).strip().lstrip("#").casefold()
+        if term:
+            filters = [Activity.title.ilike(f"%{term}%")]
+            if term.isdigit():
+                filters.append(cast(Activity.id, String).like(f"{term}%"))
+            query = query.where(or_(*filters))
+        async with self.sessions() as session:
+            result = await session.scalars(
+                query.order_by(Activity.starts_at.desc(), Activity.id.desc()).limit(limit)
+            )
+            return list(result)
 
     async def list_activities(self, guild_id: int, limit: int = 10) -> list[Activity]:
         async with self.sessions() as session:
