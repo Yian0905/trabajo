@@ -116,13 +116,15 @@ class ActivityRoleView(discord.ui.View):
                 (
                     icon
                     for keyword, icon in (
-                        ("flamig", "🔥"),
-                        ("flaming", "🔥"),
+                        ("flam", "🔥"),
                         ("tank", "🛡️"),
                         ("tanque", "🛡️"),
                         ("dps", "⚔️"),
                         ("heler", "✨"),
                         ("healer", "✨"),
+                        ("sanador", "✨"),
+                        ("curandero", "✨"),
+                        ("support", "✨"),
                         ("buffer", "✨"),
                     )
                     if keyword in normalized_name
