@@ -12,6 +12,9 @@ from bot.services.common import ServiceBase, _snapshot
 from bot.services.constants import RESULT_OUTCOMES
 
 
+_TOTAL_SILVER_DESCRIPTION = "__activity_silver_total__"
+
+
 class ActivityRecordOperations(ServiceBase):
     async def record_result(
         self,
@@ -152,6 +155,67 @@ class ActivityRecordOperations(ServiceBase):
                 ),
             )
             return loot
+
+    async def record_activity_silver(
+        self,
+        *,
+        guild_id: int,
+        guild_name: str,
+        actor_user_id: int,
+        activity_id: int,
+        amount: int,
+    ) -> ActivityCashFlow:
+        if amount < 1:
+            raise ValueError("El total de Silver debe ser mayor que cero.")
+        async with self.sessions() as session, session.begin():
+            actor = await self._ensure_member(
+                session, guild_id, guild_name, actor_user_id
+            )
+            activity = await session.scalar(
+                select(Activity).where(
+                    Activity.id == activity_id, Activity.guild_id == guild_id
+                )
+            )
+            if activity is None:
+                raise ValueError("No encontré esa actividad en este servidor.")
+            if activity.status != "completed":
+                raise ValueError("Finaliza la actividad antes de registrar el Silver total.")
+
+            cash_flow = await session.scalar(
+                select(ActivityCashFlow)
+                .where(
+                    ActivityCashFlow.activity_id == activity_id,
+                    ActivityCashFlow.kind == "income",
+                    ActivityCashFlow.description == _TOTAL_SILVER_DESCRIPTION,
+                )
+                .order_by(ActivityCashFlow.id)
+                .limit(1)
+            )
+            before = _snapshot(amount=cash_flow.amount) if cash_flow else None
+            if cash_flow is None:
+                cash_flow = ActivityCashFlow(
+                    activity_id=activity_id,
+                    kind="income",
+                    amount=amount,
+                    description=_TOTAL_SILVER_DESCRIPTION,
+                    recorded_by_member_id=actor.id,
+                )
+                session.add(cash_flow)
+            else:
+                cash_flow.amount = amount
+                cash_flow.recorded_by_member_id = actor.id
+            await session.flush()
+            await self._audit(
+                session,
+                guild_id=guild_id,
+                actor_id=actor.id,
+                action="activity.silver_total_recorded",
+                entity_type="activity_cash_flow",
+                entity_id=cash_flow.id,
+                before=before,
+                after=_snapshot(amount=amount),
+            )
+            return cash_flow
 
     async def record_cash_flow(
         self,
