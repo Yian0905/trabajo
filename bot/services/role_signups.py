@@ -11,13 +11,16 @@ class RoleSignupOperations(ServiceBase):
             raise ValueError("El nombre debe tener entre 1 y 40 caracteres.")
         async with self.sessions() as session, session.begin():
             existing = await session.scalar(
-                select(GameRole.id).where(
+                select(GameRole).where(
                     GameRole.guild_id == guild_id,
                     GameRole.normalized_name == _normalized_name(clean),
                 )
             )
             if existing is not None:
-                raise ValueError("Ese rol ya existe en este servidor.")
+                if existing.active:
+                    raise ValueError("Ese rol ya existe en este servidor.")
+                existing.active = True
+                return existing
             role = GameRole(
                 guild_id=guild_id,
                 name=clean,
