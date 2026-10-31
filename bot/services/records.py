@@ -7,6 +7,8 @@ from bot.models import (
     ActivityResult,
     ItemMovement,
     StorageLocation,
+    SilverSettlement,
+    SilverSettlementActivity,
 )
 from bot.services.common import ServiceBase, _snapshot
 from bot.services.constants import RESULT_OUTCOMES
@@ -180,6 +182,23 @@ class ActivityRecordOperations(ServiceBase):
                 raise ValueError("No encontré esa actividad en este servidor.")
             if activity.status != "completed":
                 raise ValueError("Finaliza la actividad antes de registrar el Silver total.")
+            active_settlement = await session.scalar(
+                select(SilverSettlementActivity.id)
+                .join(
+                    SilverSettlement,
+                    SilverSettlementActivity.settlement_id == SilverSettlement.id,
+                )
+                .where(
+                    SilverSettlementActivity.activity_id == activity_id,
+                    SilverSettlement.status.in_(("open", "closed")),
+                )
+                .limit(1)
+            )
+            if active_settlement is not None:
+                raise ValueError(
+                    "Esta actividad pertenece a una cuenta de pagos. "
+                    "Cancela la cuenta antes de corregir el Silver."
+                )
 
             cash_flow = await session.scalar(
                 select(ActivityCashFlow)

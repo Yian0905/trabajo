@@ -221,7 +221,7 @@ class RoleSignupOperations(ServiceBase):
         actor_user_id: int,
         activity_id: int,
         role_slot_id: int,
-    ) -> tuple[Enrollment, int, int]:
+    ) -> tuple[Enrollment, str, int | None]:
         async with self.sessions() as session, session.begin():
             member = await self._ensure_member(
                 session, guild_id, guild_name, actor_user_id
@@ -247,15 +247,76 @@ class RoleSignupOperations(ServiceBase):
                 )
             )
             if existing is not None and existing.status in ("confirmed", "waitlisted"):
-                if existing.role_slot_id == role_slot_id and existing.status == "confirmed":
-                    raise ValueError("Ya elegiste ese rol.")
                 attended = await session.scalar(
                     select(Attendance.id).where(
                         Attendance.enrollment_id == existing.id
                     )
                 )
                 if attended is not None:
-                    raise ValueError("No puedes cambiar de rol después de registrar asistencia.")
+                    raise ValueError(
+                        "No puedes cambiar o cancelar tu rol después de registrar asistencia."
+                    )
+                if existing.role_slot_id == role_slot_id:
+                    previous_status = existing.status
+                    previous_slot_id = existing.role_slot_id
+                    existing.status = "cancelled"
+                    existing.queue_position = None
+                    promoted_user_id = None
+                    activity = await session.get(Activity, activity_id)
+                    if previous_status == "confirmed":
+                        if activity.confirmed_count > 0:
+                            activity.confirmed_count -= 1
+                        next_enrollment = await session.scalar(
+                            select(Enrollment)
+                            .where(
+                                Enrollment.activity_id == activity_id,
+                                Enrollment.role_slot_id == role_slot_id,
+                                Enrollment.status == "waitlisted",
+                            )
+                            .order_by(
+                                Enrollment.queue_position,
+                                Enrollment.id,
+                            )
+                            .limit(1)
+                        )
+                        if next_enrollment is not None and (
+                            activity.capacity is None
+                            or activity.confirmed_count < activity.capacity
+                        ):
+                            next_enrollment.status = "confirmed"
+                            next_enrollment.queue_position = None
+                            activity.confirmed_count += 1
+                            promoted_user_id = await session.scalar(
+                                select(GuildMember.discord_user_id).where(
+                                    GuildMember.id == next_enrollment.guild_member_id
+                                )
+                            )
+                            await self._audit(
+                                session,
+                                guild_id=guild_id,
+                                actor_id=member.id,
+                                action="enrollment.promoted",
+                                entity_type="enrollment",
+                                entity_id=next_enrollment.id,
+                                before=_snapshot(status="waitlisted"),
+                                after=_snapshot(status="confirmed"),
+                            )
+                    await self._renumber_waitlist(session, activity_id)
+                    await session.flush()
+                    await self._audit(
+                        session,
+                        guild_id=guild_id,
+                        actor_id=member.id,
+                        action="enrollment.cancelled",
+                        entity_type="enrollment",
+                        entity_id=existing.id,
+                        before=_snapshot(
+                            status=previous_status,
+                            role_slot_id=previous_slot_id,
+                        ),
+                        after=_snapshot(status="cancelled"),
+                    )
+                    return existing, "cancelled", promoted_user_id
             elif existing is not None:
                 attended = await session.scalar(
                     select(Attendance.id).where(
@@ -263,7 +324,9 @@ class RoleSignupOperations(ServiceBase):
                     )
                 )
                 if attended is not None:
-                    raise ValueError("No puedes volver a inscribirte después de registrar asistencia.")
+                    raise ValueError(
+                        "No puedes volver a inscribirte después de registrar asistencia."
+                    )
 
             occupied = await session.scalar(
                 select(func.count(Enrollment.id)).where(
@@ -288,6 +351,7 @@ class RoleSignupOperations(ServiceBase):
                 session.add(enrollment)
                 activity.confirmed_count += 1
                 action = "enrollment.created"
+                result_action = "joined"
             else:
                 enrollment = existing
                 enrollment.role_slot_id = slot.id
@@ -301,6 +365,9 @@ class RoleSignupOperations(ServiceBase):
                     "enrollment.role_changed"
                     if previous_status == "confirmed"
                     else "enrollment.reactivated"
+                )
+                result_action = (
+                    "changed" if previous_status == "confirmed" else "joined"
                 )
 
             await session.flush()
@@ -320,4 +387,4 @@ class RoleSignupOperations(ServiceBase):
                     status="confirmed", role_slot_id=slot.id, role=slot.game_role_id
                 ),
             )
-            return enrollment, occupied + 1, slot.capacity
+            return enrollment, result_action, None

@@ -322,6 +322,97 @@ class ActivityCashFlow(Base):
     )
 
 
+class SilverSettlement(Base):
+    __tablename__ = "silver_settlements"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('open', 'closed', 'cancelled')", name="ck_silver_settlement_status"
+        ),
+        CheckConstraint(
+            "guild_percent >= 0 AND guild_percent <= 100",
+            name="ck_silver_settlement_percent",
+        ),
+        CheckConstraint("end_at > start_at", name="ck_silver_settlement_period"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    guild_id: Mapped[int] = mapped_column(
+        ForeignKey("guilds.discord_guild_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    start_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    end_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    guild_percent: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    gross_silver: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    guild_silver: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    distributed_silver: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_by_member_id: Mapped[int] = mapped_column(
+        ForeignKey("guild_members.id"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(
+        String(12), nullable=False, default="open", index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class SilverSettlementPayout(Base):
+    __tablename__ = "silver_settlement_payouts"
+    __table_args__ = (
+        UniqueConstraint(
+            "settlement_id", "guild_member_id", name="uq_settlement_member_payout"
+        ),
+        CheckConstraint("amount >= 0", name="ck_settlement_payout_amount"),
+        CheckConstraint(
+            "status IN ('unpaid', 'paid')", name="ck_settlement_payout_status"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    settlement_id: Mapped[int] = mapped_column(
+        ForeignKey("silver_settlements.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    guild_member_id: Mapped[int] = mapped_column(
+        ForeignKey("guild_members.id"), nullable=False, index=True
+    )
+    amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(12), nullable=False, default="unpaid", index=True
+    )
+    paid_by_member_id: Mapped[int | None] = mapped_column(
+        ForeignKey("guild_members.id"), nullable=True
+    )
+    paid_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class SilverSettlementActivity(Base):
+    __tablename__ = "silver_settlement_activities"
+    __table_args__ = (
+        UniqueConstraint(
+            "settlement_id", "activity_id", name="uq_settlement_activity"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    settlement_id: Mapped[int] = mapped_column(
+        ForeignKey("silver_settlements.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    activity_id: Mapped[int] = mapped_column(
+        ForeignKey("activities.id", ondelete="RESTRICT"), nullable=False
+    )
+
+
 class StorageLocation(Base):
     __tablename__ = "storage_locations"
     __table_args__ = (

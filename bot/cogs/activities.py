@@ -114,7 +114,7 @@ class ActivityRoleView(discord.ui.View):
                 label=f"{role['name']} {occupied}/{capacity}"[:80],
                 style=discord.ButtonStyle.primary,
                 custom_id=f"activity_role:{activity_id}:{role['slot_id']}",
-                disabled=(occupied >= capacity or not is_open),
+                disabled=not is_open,
                 row=index // 5,
             )
             button.callback = self._callback(int(role["slot_id"]))
@@ -127,7 +127,7 @@ class ActivityRoleView(discord.ui.View):
                 return
             await interaction.response.defer()
             try:
-                await self.cog.service.enroll_for_game_role(
+                _, action, promoted_user_id = await self.cog.service.enroll_for_game_role(
                     guild_id=interaction.guild.id,
                     guild_name=interaction.guild.name,
                     actor_user_id=interaction.user.id,
@@ -154,10 +154,13 @@ class ActivityRoleView(discord.ui.View):
                 (role["name"] for role in roles if role["slot_id"] == role_slot_id),
                 "rol",
             )
-            await interaction.followup.send(
-                f"Tu inscripción ahora está en **{selected_role}**.",
-                ephemeral=True,
-            )
+            if action == "cancelled":
+                response_message = "Cancelaste tu inscripción con el mismo botón."
+                if promoted_user_id:
+                    response_message += f" <@{promoted_user_id}> recibió tu cupo."
+            else:
+                response_message = f"Tu inscripción ahora está en **{selected_role}**."
+            await interaction.followup.send(response_message, ephemeral=True)
         return callback
 
 
@@ -317,6 +320,37 @@ class ActivityCog(commands.Cog):
             app_commands.Choice(name=role.name, value=role.name)
             for role in roles if current.casefold() in role.name.casefold()
         ][:25]
+
+    async def _autocomplete_settlement(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[int]]:
+        if interaction.guild is None:
+            return []
+        settlements = await self.service.list_open_settlements(interaction.guild.id)
+        return [
+            app_commands.Choice(
+                name=f"Cuenta #{item.id} · {item.start_at:%Y-%m-%d}"[:100],
+                value=item.id,
+            )
+            for item in settlements
+            if not current or current in str(item.id)
+        ][:25]
+
+    async def _display_member_names(
+        self, guild: discord.Guild, user_ids: set[int]
+    ) -> dict[int, str]:
+        names: dict[int, str] = {}
+        for user_id in user_ids:
+            member = guild.get_member(user_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(user_id)
+                except discord.HTTPException:
+                    member = None
+            names[user_id] = (
+                member.display_name if member is not None else f"<@{user_id}>"
+            )
+        return names
 
     async def _autocomplete_activity(
         self, interaction: discord.Interaction, current: str
@@ -753,7 +787,8 @@ class ActivityCog(commands.Cog):
             f"Gremio ({porcentaje_gremio}%): **{guild_silver:,}** · "
             f"Repartido: **{distributed:,}** · "
             f"Sin repartir: **{unassigned:,}** · "
-            f"Sin Silver registrado: **{len(report['missing_silver'])}**"
+            f"Sin Silver registrado: **{len(report['missing_silver'])}** · "
+            f"Ya en cuenta de pagos: **{report['already_settled']}**"
         )
         await interaction.followup.send(summary, ephemeral=True)
 
@@ -803,6 +838,252 @@ class ActivityCog(commands.Cog):
         chunks: list[str] = []
         current = ""
         for line in wrapped_lines:
+            candidate = f"{current}\n{line}" if current else line
+            if len(candidate) > 1800 and current:
+                chunks.append(current)
+                current = line
+            else:
+                current = candidate
+        if current:
+            chunks.append(current)
+        for chunk in chunks:
+            await interaction.followup.send(chunk, ephemeral=True)
+
+    @app_commands.command(
+        name="pagar",
+        description="Crea la cuenta de pagos para actividades finalizadas.",
+    )
+    @app_commands.describe(
+        desde="Inicio UTC; si se omite, usa la semana UTC anterior completa.",
+        hasta="Fin UTC inclusivo; si se omite, usa la semana UTC anterior completa.",
+        porcentaje_gremio="Porcentaje del Silver de cada actividad que queda para el gremio.",
+    )
+    @app_commands.guild_only()
+    async def create_silver_payments(
+        self,
+        interaction: discord.Interaction,
+        desde: str | None = None,
+        hasta: str | None = None,
+        porcentaje_gremio: app_commands.Range[int, 0, 100] = 0,
+    ) -> None:
+        if not await self._deny_unless_authorized(interaction, "activity.economy"):
+            return
+        guild = _guild(interaction)
+        if (desde is None) != (hasta is None):
+            await interaction.response.send_message(
+                "Indica tanto 'desde' como 'hasta', o deja ambos vacíos para la semana UTC anterior.",
+                ephemeral=True,
+            )
+            return
+        try:
+            if desde is not None and hasta is not None:
+                start_at = _parse_datetime(desde)
+                end_inclusive = _parse_datetime(hasta)
+                if start_at > end_inclusive:
+                    raise ValueError("La fecha inicial debe ser anterior o igual a la final.")
+                end_at = end_inclusive + timedelta(minutes=1)
+            else:
+                now = datetime.now(timezone.utc)
+                this_monday = now.replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                ) - timedelta(days=now.weekday())
+                end_at = this_monday
+                start_at = end_at - timedelta(days=7)
+                end_inclusive = end_at - timedelta(minutes=1)
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            settlement = await self.service.create_silver_settlement(
+                guild_id=guild.id,
+                guild_name=guild.name,
+                actor_user_id=interaction.user.id,
+                start_at=start_at,
+                end_at=end_at,
+                guild_percent=porcentaje_gremio,
+            )
+            details = await self.service.get_settlement_details(
+                guild.id, settlement.id
+            )
+        except ValueError as error:
+            await interaction.followup.send(str(error), ephemeral=True)
+            return
+        if details is None:
+            await interaction.followup.send(
+                "No pude recuperar la cuenta de pagos creada.", ephemeral=True
+            )
+            return
+        payouts = details["payouts"]
+        names = await self._display_member_names(
+            guild, {item["discord_user_id"] for item in payouts}
+        )
+        summary = (
+            f"**Cuenta de pagos #{settlement.id} · UTC "
+            f"{start_at:%Y-%m-%d %H:%M} a {end_inclusive:%Y-%m-%d %H:%M}**\n"
+            f"Actividades: {len(details['activity_ids'])} · Total: "
+            f"{settlement.gross_silver:,} Silver · Gremio "
+            f"({porcentaje_gremio}%): {settlement.guild_silver:,} · "
+            f"Para miembros: {settlement.distributed_silver:,} Silver\n"
+            f"Pagos: 0/{len(payouts)} pagados. Todos empiezan como **No pagado**. "
+            f"Usa /pago_estado para actualizar."
+        )
+        await interaction.followup.send(summary, ephemeral=True)
+        lines = [
+            f"{names[item['discord_user_id']]} — {item['amount']:,} Silver · No pagado"
+            for item in payouts
+        ]
+        payout_chunks: list[str] = []
+        payout_chunk = ""
+        for line in lines:
+            candidate = f"{payout_chunk}\n{line}" if payout_chunk else line
+            if len(candidate) > 1800 and payout_chunk:
+                payout_chunks.append(payout_chunk)
+                payout_chunk = line
+            else:
+                payout_chunk = candidate
+        if payout_chunk:
+            payout_chunks.append(payout_chunk)
+        for chunk in payout_chunks:
+            await interaction.followup.send(chunk, ephemeral=True)
+
+    @app_commands.command(
+        name="pago_cancelar",
+        description="Cancela una cuenta de pagos abierta para volver a calcularla.",
+    )
+    @app_commands.autocomplete(liquidacion=_autocomplete_settlement)
+    @app_commands.guild_only()
+    async def cancel_silver_payment(
+        self, interaction: discord.Interaction, liquidacion: int
+    ) -> None:
+        if not await self._deny_unless_authorized(interaction, "activity.economy"):
+            return
+        guild = _guild(interaction)
+        try:
+            await self.service.cancel_silver_settlement(
+                guild_id=guild.id,
+                guild_name=guild.name,
+                actor_user_id=interaction.user.id,
+                settlement_id=liquidacion,
+            )
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"Cuenta #{liquidacion} cancelada. Puedes corregir el Silver o la asistencia "
+            "y crearla de nuevo con /pagar.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="pago_estado",
+        description="Marca el pago de un miembro como Pagado o No pagado.",
+    )
+    @app_commands.autocomplete(liquidacion=_autocomplete_settlement)
+    @app_commands.choices(
+        estado=[
+            app_commands.Choice(name="Pagado", value="paid"),
+            app_commands.Choice(name="No pagado", value="unpaid"),
+        ]
+    )
+    @app_commands.guild_only()
+    async def set_payout_status(
+        self,
+        interaction: discord.Interaction,
+        liquidacion: int,
+        miembro: discord.Member,
+        estado: app_commands.Choice[str],
+    ) -> None:
+        if not await self._deny_unless_authorized(interaction, "activity.economy"):
+            return
+        guild = _guild(interaction)
+        await interaction.response.defer(ephemeral=True)
+        try:
+            result = await self.service.set_settlement_payout_status(
+                guild_id=guild.id,
+                guild_name=guild.name,
+                actor_user_id=interaction.user.id,
+                settlement_id=liquidacion,
+                target_user_id=miembro.id,
+                status=estado.value,
+            )
+        except ValueError as error:
+            await interaction.followup.send(str(error), ephemeral=True)
+            return
+
+        if result["closed"]:
+            for activity_id in result["archived_activity_ids"]:
+                try:
+                    await self._refresh_activity_post(guild.id, activity_id)
+                except discord.HTTPException:
+                    logger.exception(
+                        "No se pudo actualizar el anuncio de la actividad #%s",
+                        activity_id,
+                    )
+            message = (
+                f"{miembro.mention} marcado como **Pagado**. "
+                f"Todos los pagos de la cuenta #{liquidacion} están completos; "
+                "las actividades se archivaron y la cuenta nueva queda libre."
+            )
+        else:
+            label = "Pagado" if estado.value == "paid" else "No pagado"
+            message = (
+                f"{miembro.mention}: **{label}** · "
+                f"{result['paid_count']}/{result['total_count']} pagos completados "
+                f"en la cuenta #{liquidacion}."
+            )
+        await interaction.followup.send(message, ephemeral=True)
+
+    @app_commands.command(
+        name="pagos",
+        description="Consulta las cuentas de pago recientes y sus estados.",
+    )
+    @app_commands.guild_only()
+    async def list_silver_payments(self, interaction: discord.Interaction) -> None:
+        if not await self._deny_unless_authorized(interaction, "activity.economy"):
+            return
+        guild = _guild(interaction)
+        settlements = await self.service.list_recent_settlements(guild.id)
+        if not settlements:
+            await interaction.response.send_message(
+                "Todavía no hay cuentas de pago.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        lines: list[str] = []
+        for settlement in settlements:
+            details = await self.service.get_settlement_details(
+                guild.id, settlement.id
+            )
+            if details is None:
+                continue
+            payouts = details["payouts"]
+            names = await self._display_member_names(
+                guild, {item["discord_user_id"] for item in payouts}
+            )
+            paid_count = details["paid_count"]
+            total_count = details["total_count"]
+            status_label = {
+                "open": "Abierta",
+                "closed": "Cerrada",
+                "cancelled": "Cancelada",
+            }.get(settlement.status, settlement.status)
+            lines.append(
+                f"**Cuenta #{settlement.id} · {status_label} · "
+                f"{settlement.start_at:%Y-%m-%d}–"
+                f"{(settlement.end_at - timedelta(minutes=1)):%Y-%m-%d}** "
+                f"({paid_count}/{total_count} pagados)"
+            )
+            lines.extend(
+                f"{names[item['discord_user_id']]} — {item['amount']:,} Silver · "
+                f"{'Pagado' if item['status'] == 'paid' else 'No pagado'}"
+                for item in payouts
+            )
+
+        chunks: list[str] = []
+        current = ""
+        for line in lines:
             candidate = f"{current}\n{line}" if current else line
             if len(candidate) > 1800 and current:
                 chunks.append(current)
@@ -872,29 +1153,6 @@ class ActivityCog(commands.Cog):
             estado.value,
             motivo,
         )
-
-    @app_commands.command(name="cancelar_inscripcion", description="Cancela tu inscripción.")
-    @app_commands.autocomplete(activity_id=_autocomplete_activity)
-    @app_commands.guild_only()
-    async def cancel_enrollment(
-        self, interaction: discord.Interaction, activity_id: int
-    ) -> None:
-        guild = _guild(interaction)
-        try:
-            _, promoted_user_id = await self.service.cancel_enrollment(
-                guild_id=guild.id,
-                guild_name=guild.name,
-                actor_user_id=interaction.user.id,
-                activity_id=activity_id,
-            )
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
-            return
-        await self._refresh_activity_post(guild.id, activity_id)
-        message = f"Cancelaste tu inscripción en la actividad #{activity_id}."
-        if promoted_user_id:
-            message += f" <@{promoted_user_id}> recibió la plaza liberada."
-        await interaction.response.send_message(message, ephemeral=True)
 
     @app_commands.command(name="actividad_inscritos", description="Muestra inscritos y lista de espera.")
     @app_commands.autocomplete(activity_id=_autocomplete_activity)

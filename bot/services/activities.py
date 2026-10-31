@@ -5,6 +5,7 @@ from bot.services.enrollments import EnrollmentOperations
 from bot.services.records import ActivityRecordOperations
 from bot.services.role_signups import RoleSignupOperations
 from bot.services.reporting import ReportingOperations
+from bot.services.settlements import SettlementOperations
 from bot.services.storage import StorageOperations
 
 
@@ -15,6 +16,7 @@ class ActivityService(
     ActivityRecordOperations,
     StorageOperations,
     ReportingOperations,
+    SettlementOperations,
     RoleSignupOperations,
 ):
     pass
