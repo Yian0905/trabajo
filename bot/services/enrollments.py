@@ -2,8 +2,8 @@ from datetime import datetime, timezone
 
 from sqlalchemy import case, func, select, update
 
-from bot.models import Activity, Attendance, Character, Enrollment, GuildMember
-from bot.services.common import ServiceBase, _normalized_name, _snapshot
+from bot.models import Activity, Attendance, Enrollment, GuildMember
+from bot.services.common import ServiceBase, _snapshot
 from bot.services.constants import ATTENDANCE_STATES
 
 
@@ -15,7 +15,6 @@ class EnrollmentOperations(ServiceBase):
         guild_name: str,
         actor_user_id: int,
         activity_id: int,
-        character_name: str | None = None,
     ) -> tuple[Enrollment, int | None]:
         async with self.sessions() as session, session.begin():
             member = await self._ensure_member(
@@ -33,29 +32,6 @@ class EnrollmentOperations(ServiceBase):
             await self._lock_activity(
                 session, guild_id, activity_id, open_only=True
             )
-
-            character = None
-            if character_name and character_name.strip():
-                character = await session.scalar(
-                    select(Character).where(
-                        Character.guild_id == guild_id,
-                        Character.normalized_name == _normalized_name(character_name),
-                        Character.active.is_(True),
-                    )
-                )
-                if character is not None and character.guild_member_id != member.id:
-                    raise ValueError(
-                        "Ese personaje ya está asociado a otro miembro del gremio."
-                    )
-                if character is None:
-                    character = Character(
-                        guild_id=guild_id,
-                        guild_member_id=member.id,
-                        name=character_name.strip(),
-                        normalized_name=_normalized_name(character_name),
-                    )
-                    session.add(character)
-                    await session.flush()
 
             existing = await session.scalar(
                 select(Enrollment).where(
@@ -109,14 +85,12 @@ class EnrollmentOperations(ServiceBase):
                 enrollment = Enrollment(
                     activity_id=activity_id,
                     guild_member_id=member.id,
-                    character_id=character.id if character else None,
                     status=status,
                     queue_position=queue_position,
                 )
                 session.add(enrollment)
             else:
                 enrollment = existing
-                enrollment.character_id = character.id if character else None
                 enrollment.status = status
                 enrollment.queue_position = queue_position
                 enrollment.requested_at = datetime.now(timezone.utc)
@@ -245,7 +219,6 @@ class EnrollmentOperations(ServiceBase):
         target_user_id: int,
         new_status: str,
         reason: str,
-        character_name: str | None = None,
     ) -> tuple[Enrollment, int | None]:
         if new_status not in ("confirmed", "rejected"):
             raise ValueError("El estado administrativo debe ser confirmed o rejected.")
@@ -287,30 +260,6 @@ class EnrollmentOperations(ServiceBase):
             old_status = enrollment.status
             if old_status == new_status:
                 raise ValueError(f"La inscripción ya está en estado {new_status}.")
-
-            if character_name and character_name.strip():
-                normalized = _normalized_name(character_name)
-                character = await session.scalar(
-                    select(Character).where(
-                        Character.guild_id == guild_id,
-                        Character.normalized_name == normalized,
-                        Character.active.is_(True),
-                    )
-                )
-                if character is not None and character.guild_member_id != target.id:
-                    raise ValueError(
-                        "Ese personaje ya está asociado a otro miembro del gremio."
-                    )
-                if character is None:
-                    character = Character(
-                        guild_id=guild_id,
-                        guild_member_id=target.id,
-                        name=character_name.strip(),
-                        normalized_name=normalized,
-                    )
-                    session.add(character)
-                    await session.flush()
-                enrollment.character_id = character.id
 
             promoted_user_id = None
             if new_status == "confirmed":
@@ -397,7 +346,6 @@ class EnrollmentOperations(ServiceBase):
                 before=_snapshot(status=old_status),
                 after=_snapshot(
                     status=new_status,
-                    character_id=enrollment.character_id,
                 ),
                 reason=reason.strip() or None,
             )
