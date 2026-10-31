@@ -44,12 +44,12 @@ Por defecto, solo administradores de Discord pueden crear actividades, registrar
 - Al crearla, la actividad queda abierta. En `/actividad_estado` selecciona la actividad por nombre y elige una acción en español: cerrar inscripciones, finalizar, cancelar o archivar.
 - `/asistencia`: registra asistencia, ausencia o justificación; la llegada se registra con la hora UTC actual al marcar asistencia; la salida puede indicarse en formato `AAAA-MM-DD HH:mm`.
 - `/actividad_resultado`: registra el resumen al finalizar.
-- `/banco_crear`, `/ubicacion_crear`, `/actividad_botin`, `/botin_mover`: registra bancos, botín y movimientos físicos. Valor estimado y Silver real se mantienen separados.
-- `/actividad_silver`: registra ingresos y gastos reales una vez finalizada la actividad. No vuelvas a registrar aquí un ingreso ya capturado en `Silver real recibido` de un objeto. No crea pagos ni mueve saldo entre cuentas.
+- `/actividad_silver`: registra o corrige una sola cifra con el Silver total de una actividad finalizada. Ya no es necesario desglosar objetos, bancos ni ubicaciones; los registros antiguos se conservan.
+- `/informe_semanal`: sin fechas usa la semana UTC actual (lunes 00:00 a domingo 23:59). También acepta `desde` y `hasta` UTC, y un porcentaje opcional para el gremio. El porcentaje se descuenta en cada actividad; el resto se divide en partes iguales entre sus asistentes marcados como `Asistió`. Luego el informe suma por Discord y muestra cuántas actividades asistió cada persona. Si no hay asistentes marcados, el resto queda sin repartir.
 - `/actividad_auditoria`: muestra cambios asociados a la actividad.
 - Las fechas y horas de actividades e informes se muestran en UTC.
 
-Las correcciones quedan en auditoría. No se implementan todavía liquidaciones ni pagos: requieren definir y aprobar las reglas de elegibilidad y reparto antes de mover Silver.
+Las correcciones quedan en auditoría. El informe calcula cuánto corresponde a cada persona, pero el bot no realiza transferencias ni pagos dentro del juego.
 
 ## Pruebas
 
