@@ -346,7 +346,7 @@ class ActivityCog(commands.Cog):
             guild_id, activity.creator_member_id
         )
         embed.add_field(
-            name="Organiza",
+            name="Organizado por",
             value=f"<@{organizer_user_id}>" if organizer_user_id else "No disponible",
             inline=True,
         )
