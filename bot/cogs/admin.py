@@ -119,40 +119,6 @@ class AdminCog(commands.Cog):
             ephemeral=True,
         )
 
-    @app_commands.command(
-        name="configurar_zona_horaria",
-        description="Define la zona horaria del servidor para informes.",
-    )
-    @app_commands.guild_only()
-    async def set_timezone(
-        self, interaction: discord.Interaction, zona_iana: str
-    ) -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                "Este comando solo funciona dentro de un servidor.", ephemeral=True
-            )
-            return
-        if not isinstance(interaction.user, discord.Member) or not (
-            interaction.user.guild_permissions.administrator
-        ):
-            await interaction.response.send_message(
-                "Solo un administrador puede configurar la zona horaria.",
-                ephemeral=True,
-            )
-            return
-        try:
-            await self.bot.activity_service.set_guild_timezone(
-                guild_id=interaction.guild.id,
-                guild_name=interaction.guild.name,
-                actor_user_id=interaction.user.id,
-                timezone_name=zona_iana,
-            )
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
-            return
-        await interaction.response.send_message(
-            f"Zona horaria configurada: `{zona_iana}`.", ephemeral=True
-        )
 
 
 async def setup(bot: BotProtocol) -> None:
