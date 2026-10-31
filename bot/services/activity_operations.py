@@ -2,8 +2,16 @@ from datetime import datetime, timezone
 
 from sqlalchemy import String, cast, or_, select, update
 
-from bot.models import Activity, ActivityResult, Enrollment
-from bot.services.common import ServiceBase, _snapshot
+from bot.models import (
+    Activity,
+    ActivityComposition,
+    ActivityCompositionRole,
+    ActivityResult,
+    ActivityRoleSlot,
+    Enrollment,
+    GameRole,
+)
+from bot.services.common import ServiceBase, _normalized_name, _snapshot
 from bot.services.constants import ACTIVITY_CATEGORIES, _TRANSITIONS
 
 
@@ -21,6 +29,7 @@ class ActivityOperations(ServiceBase):
         capacity: int | None,
         description: str = "",
         requirements: str = "",
+        composition_name: str | None = None,
     ) -> Activity:
         category = category.casefold()
         if category not in ACTIVITY_CATEGORIES:
@@ -52,6 +61,48 @@ class ActivityOperations(ServiceBase):
             )
             session.add(activity)
             await session.flush()
+            composition = None
+            if composition_name:
+                composition = await session.scalar(
+                    select(ActivityComposition).where(
+                        ActivityComposition.guild_id == guild_id,
+                        ActivityComposition.normalized_name
+                        == _normalized_name(composition_name),
+                    )
+                )
+                if composition is None:
+                    raise ValueError("No encontré esa composición en este servidor.")
+                composition_rows = list(
+                    (
+                        await session.execute(
+                            select(ActivityCompositionRole, GameRole)
+                            .join(
+                                GameRole,
+                                ActivityCompositionRole.game_role_id == GameRole.id,
+                            )
+                            .where(
+                                ActivityCompositionRole.composition_id == composition.id
+                            )
+                            .order_by(GameRole.name)
+                        )
+                    ).all()
+                )
+                if not composition_rows:
+                    raise ValueError("La composición no tiene roles configurados.")
+                if any(not role.active for _, role in composition_rows):
+                    raise ValueError(
+                        "La composición contiene un rol inactivo. Reactívalo antes de usarla."
+                    )
+                if len(composition_rows) > 25:
+                    raise ValueError("La composición supera el límite de 25 roles de Discord.")
+                for composition_role, game_role in composition_rows:
+                    session.add(
+                        ActivityRoleSlot(
+                            activity_id=activity.id,
+                            game_role_id=game_role.id,
+                            capacity=composition_role.capacity,
+                        )
+                    )
             await self._audit(
                 session,
                 guild_id=guild_id,
@@ -68,6 +119,7 @@ class ActivityOperations(ServiceBase):
                     description=activity.description,
                     requirements=activity.requirements,
                     status=activity.status,
+                    composition=composition.name if composition else None,
                 ),
             )
             return activity

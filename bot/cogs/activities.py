@@ -227,6 +227,10 @@ class ActivityCog(commands.Cog):
 
     @app_commands.command(name="actividad_crear", description="Crea y publica una actividad.")
     @app_commands.guild_only()
+    @app_commands.autocomplete(composicion=_autocomplete_composition)
+    @app_commands.describe(
+        composicion="Plantilla de roles y cupos opcional para publicar la actividad completa."
+    )
     @app_commands.choices(
         categoria=[
             app_commands.Choice(name="PvE", value="pve"),
@@ -251,6 +255,7 @@ class ActivityCog(commands.Cog):
         inicio: str,
         ubicacion: app_commands.Choice[str],
         descripcion: str = "",
+        composicion: str | None = None,
     ) -> None:
         if not await self._deny_unless_authorized(interaction, "activity.manage"):
             return
@@ -263,12 +268,16 @@ class ActivityCog(commands.Cog):
                 title=titulo, starts_at=_parse_start_time(inicio),
                 location=ubicacion.value, capacity=None,
                 description=descripcion, requirements="",
+                composition_name=composicion,
             )
             if interaction.channel is None:
                 raise ValueError("No hay un canal donde publicar la actividad.")
+            roles = await self.service.role_signup_overview(
+                guild_id=guild.id, activity_id=activity.id
+            )
             message = await interaction.channel.send(
                 embed=await self._activity_embed(guild.id, activity),
-                view=ActivityRoleView(self, activity.id, []),
+                view=self._role_view(activity.id, roles),
             )
             await self.service.set_discord_message(
                 guild_id=guild.id, guild_name=guild.name,
@@ -296,6 +305,19 @@ class ActivityCog(commands.Cog):
             for role in roles if current.casefold() in role.name.casefold()
         ][:25]
 
+    async def _autocomplete_composition(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        if interaction.guild is None:
+            return []
+        compositions = await self.service.list_compositions(interaction.guild.id)
+        query = current.casefold()
+        return [
+            app_commands.Choice(name=str(item["name"])[:100], value=str(item["name"]))
+            for item in compositions
+            if not query or query in str(item["name"]).casefold()
+        ][:25]
+
     async def _autocomplete_activity(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[int]]:
@@ -319,6 +341,14 @@ class ActivityCog(commands.Cog):
             title=activity.title,
             description=activity.description or "Actividad del gremio",
             color=discord.Color.blurple(),
+        )
+        organizer_user_id = await self._actor_user_id(
+            guild_id, activity.creator_member_id
+        )
+        embed.add_field(
+            name="Organizado por",
+            value=f"<@{organizer_user_id}>" if organizer_user_id else "No disponible",
+            inline=True,
         )
         embed.add_field(name="Categoría", value=activity.category, inline=True)
         embed.add_field(name="Inicio (UTC)", value=_format_utc(activity.starts_at), inline=True)
@@ -435,6 +465,108 @@ class ActivityCog(commands.Cog):
             await interaction.response.send_message(str(error), ephemeral=True)
             return
         await interaction.response.send_message(f"Rol **{nombre}** eliminado.", ephemeral=True)
+
+    @app_commands.command(
+        name="crear_composicion",
+        description="Guarda una plantilla reutilizable de roles y cupos.",
+    )
+    @app_commands.describe(
+        nombre="Nombre de la plantilla, por ejemplo Buffoavaloniano.",
+        roles="Roles existentes y cupos, por ejemplo DPS:3, Tank:1, Heler:1.",
+    )
+    @app_commands.guild_only()
+    async def create_composition(
+        self, interaction: discord.Interaction, nombre: str, roles: str
+    ) -> None:
+        if not await self._deny_unless_authorized(interaction, "activity.manage"):
+            return
+        allocations: list[tuple[str, int]] = []
+        for entry in roles.split(","):
+            role_spec = entry.strip()
+            if not role_spec or ":" not in role_spec:
+                await interaction.response.send_message(
+                    "Usa el formato DPS:3, Tank:1, Heler:1 con roles ya creados.",
+                    ephemeral=True,
+                )
+                return
+            role_name, amount_text = role_spec.rsplit(":", 1)
+            try:
+                amount = int(amount_text.strip())
+            except ValueError:
+                await interaction.response.send_message(
+                    f"La cantidad de **{role_name.strip()}** debe ser un número.",
+                    ephemeral=True,
+                )
+                return
+            allocations.append((role_name.strip(), amount))
+
+        guild = _guild(interaction)
+        try:
+            composition = await self.service.create_composition(
+                guild_id=guild.id,
+                guild_name=guild.name,
+                actor_user_id=interaction.user.id,
+                name=nombre,
+                role_allocations=allocations,
+            )
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"Composición **{composition.name}** creada con {len(allocations)} roles.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="eliminar_composicion",
+        description="Elimina una plantilla de roles.",
+    )
+    @app_commands.autocomplete(nombre=_autocomplete_composition)
+    @app_commands.guild_only()
+    async def delete_composition(
+        self, interaction: discord.Interaction, nombre: str
+    ) -> None:
+        if not await self._deny_unless_authorized(interaction, "activity.manage"):
+            return
+        guild = _guild(interaction)
+        try:
+            await self.service.delete_composition(
+                guild_id=guild.id,
+                guild_name=guild.name,
+                actor_user_id=interaction.user.id,
+                name=nombre,
+            )
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"Composición **{nombre}** eliminada.", ephemeral=True
+        )
+
+    @app_commands.command(
+        name="composiciones",
+        description="Muestra las plantillas de roles disponibles.",
+    )
+    @app_commands.guild_only()
+    async def list_compositions(self, interaction: discord.Interaction) -> None:
+        guild = _guild(interaction)
+        compositions = await self.service.list_compositions(guild.id)
+        if not compositions:
+            await interaction.response.send_message(
+                "No hay composiciones guardadas todavía.", ephemeral=True
+            )
+            return
+        lines = [
+            f"**{item['name']}** · "
+            + ", ".join(
+                f"{role['name']} ×{role['capacity']}"
+                for role in item["roles"]
+            )
+            for item in compositions
+        ]
+        await interaction.response.send_message(
+            "\n".join(lines)[:1900], ephemeral=True
+        )
 
     @app_commands.command(name="actividad_rol_agregar", description="Añade un rol y sus cupos.")
     @app_commands.autocomplete(actividad_id=_autocomplete_activity)
