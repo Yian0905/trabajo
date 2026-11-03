@@ -65,9 +65,14 @@ class ReportingOperations(ServiceBase):
         category: str | None = None,
         leader_user_id: int | None = None,
         participant_user_id: int | None = None,
+        status: str | None = None,
         limit: int = 10,
     ) -> list[Activity]:
         statement = select(Activity).where(Activity.guild_id == guild_id)
+        if status is None:
+            statement = statement.where(Activity.status.in_(("open", "closed")))
+        else:
+            statement = statement.where(Activity.status == status)
         if start_after is not None:
             statement = statement.where(Activity.starts_at >= start_after)
         if start_before is not None:
@@ -91,6 +96,28 @@ class ReportingOperations(ServiceBase):
         async with self.sessions() as session:
             result = await session.scalars(statement)
             return list(result)
+
+    async def activity_status_summary(
+        self, guild_id: int, start_at: datetime, end_at: datetime
+    ) -> dict[str, int]:
+        async with self.sessions() as session:
+            rows = await session.execute(
+                select(Activity.status, func.count(Activity.id))
+                .where(
+                    Activity.guild_id == guild_id,
+                    Activity.starts_at >= start_at,
+                    Activity.starts_at < end_at,
+                )
+                .group_by(Activity.status)
+            )
+            counts = dict(rows.all())
+            return {
+                "open": counts.get("open", 0),
+                "closed": counts.get("closed", 0),
+                "completed": counts.get("completed", 0),
+                "cancelled": counts.get("cancelled", 0),
+                "archived": counts.get("archived", 0),
+            }
 
     async def weekly_report(
         self, guild_id: int, start_at: datetime, end_at: datetime

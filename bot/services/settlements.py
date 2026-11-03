@@ -412,3 +412,154 @@ class SettlementOperations(ServiceBase):
                 "closed": closed,
                 "archived_activity_ids": archived_ids,
             }
+    async def set_settlement_payouts_paid_bulk(
+        self,
+        *,
+        guild_id: int,
+        guild_name: str,
+        actor_user_id: int,
+        settlement_id: int,
+        target_user_ids: list[int],
+    ) -> dict[str, object]:
+        user_ids = list(dict.fromkeys(target_user_ids))
+        if not user_ids:
+            raise ValueError("Selecciona al menos un miembro.")
+        async with self.sessions() as session, session.begin():
+            actor = await self._ensure_member(
+                session, guild_id, guild_name, actor_user_id
+            )
+            settlement = await session.scalar(
+                select(SilverSettlement)
+                .where(
+                    SilverSettlement.guild_id == guild_id,
+                    SilverSettlement.id == settlement_id,
+                )
+                .with_for_update()
+            )
+            if settlement is None or settlement.status != "open":
+                raise ValueError("La cuenta ya no está abierta o no existe.")
+            rows = list(
+                (
+                    await session.execute(
+                        select(SilverSettlementPayout, GuildMember.discord_user_id)
+                        .join(
+                            GuildMember,
+                            SilverSettlementPayout.guild_member_id == GuildMember.id,
+                        )
+                        .where(
+                            SilverSettlementPayout.settlement_id == settlement.id,
+                            GuildMember.guild_id == guild_id,
+                            GuildMember.discord_user_id.in_(user_ids),
+                        )
+                        .with_for_update()
+                    )
+                ).all()
+            )
+            payout_by_user = {user_id: payout for payout, user_id in rows}
+            if set(payout_by_user) != set(user_ids):
+                raise ValueError(
+                    "La selección cambió. Revisa quiénes siguen teniendo un pago."
+                )
+            if any(payout.status != "unpaid" for payout in payout_by_user.values()):
+                raise ValueError(
+                    "Al menos un miembro ya no tiene un pago pendiente. "
+                    "No se guardó ningún cambio."
+                )
+            now = datetime.now(timezone.utc)
+            for user_id in user_ids:
+                payout = payout_by_user[user_id]
+                old_status = payout.status
+                payout.status = "paid"
+                payout.paid_by_member_id = actor.id
+                payout.paid_at = now
+                await session.flush()
+                await self._audit(
+                    session,
+                    guild_id=guild_id,
+                    actor_id=actor.id,
+                    action="silver_payout.paid",
+                    entity_type="silver_settlement_payout",
+                    entity_id=payout.id,
+                    before=_snapshot(status=old_status),
+                    after=_snapshot(
+                        status="paid",
+                        amount=payout.amount,
+                        target_user_id=user_id,
+                        batch=True,
+                    ),
+                )
+            unpaid_count = await session.scalar(
+                select(func.count(SilverSettlementPayout.id)).where(
+                    SilverSettlementPayout.settlement_id == settlement.id,
+                    SilverSettlementPayout.status == "unpaid",
+                )
+            )
+            total_count = await session.scalar(
+                select(func.count(SilverSettlementPayout.id)).where(
+                    SilverSettlementPayout.settlement_id == settlement.id
+                )
+            )
+            archived_ids: list[int] = []
+            closed = False
+            if unpaid_count == 0:
+                settlement.status = "closed"
+                settlement.closed_at = now
+                activity_ids = list(
+                    await session.scalars(
+                        select(SilverSettlementActivity.activity_id).where(
+                            SilverSettlementActivity.settlement_id == settlement.id
+                        )
+                    )
+                )
+                for activity_id in activity_ids:
+                    activity = await session.get(Activity, activity_id)
+                    if activity is None:
+                        raise ValueError(
+                            "No encontré una actividad incluida en la cuenta de pagos."
+                        )
+                    if activity.status == "completed":
+                        previous_status = activity.status
+                        activity.status = "archived"
+                        archived_ids.append(activity.id)
+                        await self._audit(
+                            session,
+                            guild_id=guild_id,
+                            actor_id=actor.id,
+                            action="activity.archived_after_payment",
+                            entity_type="activity",
+                            entity_id=activity.id,
+                            before=_snapshot(status=previous_status),
+                            after=_snapshot(status="archived"),
+                            reason=f"Cuenta de pagos #{settlement.id} completada.",
+                        )
+                    elif activity.status != "archived":
+                        raise ValueError(
+                            f"La actividad #{activity.id} cambió de estado "
+                            "y no se pudo archivar."
+                        )
+                closed = True
+                await self._audit(
+                    session,
+                    guild_id=guild_id,
+                    actor_id=actor.id,
+                    action="silver_settlement.closed",
+                    entity_type="silver_settlement",
+                    entity_id=settlement.id,
+                    before=_snapshot(status="open"),
+                    after=_snapshot(status="closed"),
+                )
+            paid_count = await session.scalar(
+                select(func.count(SilverSettlementPayout.id)).where(
+                    SilverSettlementPayout.settlement_id == settlement.id,
+                    SilverSettlementPayout.status == "paid",
+                )
+            )
+            return {
+                "settlement_id": settlement.id,
+                "batch_paid_count": len(user_ids),
+                "paid_count": paid_count or 0,
+                "total_count": total_count or 0,
+                "closed": closed,
+                "archived_activity_ids": archived_ids,
+            }
+
