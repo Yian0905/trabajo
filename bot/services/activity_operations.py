@@ -231,24 +231,24 @@ class ActivityOperations(ServiceBase):
                     candidate_query.order_by(Activity.starts_at, Activity.id)
                 )
             )
+            active_count = await session.scalar(active_query)
             activity_ids = [row.id for row in rows]
-            if not activity_ids:
-                return {"activities": [], "protected_count": 0, "active_count": 0}
-            protected_ids = set(
-                await session.scalars(
-                    select(SilverSettlementActivity.activity_id)
-                    .join(
-                        SilverSettlement,
-                        SilverSettlementActivity.settlement_id == SilverSettlement.id,
-                    )
-                    .where(
-                        SilverSettlement.guild_id == guild_id,
-                        SilverSettlementActivity.activity_id.in_(activity_ids),
-                        SilverSettlement.status.in_(("open", "closed")),
+            protected_ids: set[int] = set()
+            if activity_ids:
+                protected_ids = set(
+                    await session.scalars(
+                        select(SilverSettlementActivity.activity_id)
+                        .join(
+                            SilverSettlement,
+                            SilverSettlementActivity.settlement_id == SilverSettlement.id,
+                        )
+                        .where(
+                            SilverSettlement.guild_id == guild_id,
+                            SilverSettlementActivity.activity_id.in_(activity_ids),
+                            SilverSettlement.status.in_(("open", "closed")),
+                        )
                     )
                 )
-            )
-            active_count = await session.scalar(active_query)
             eligible = [row for row in rows if row.id not in protected_ids]
             return {
                 "activities": [
