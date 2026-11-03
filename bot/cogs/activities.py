@@ -1861,31 +1861,21 @@ class ActivityCog(commands.Cog):
             )
             return
         await interaction.response.defer(ephemeral=True)
-        paid_count = 0
-        final_result: dict[str, object] | None = None
         try:
-            for user_id in target_user_ids:
-                final_result = await self.service.set_settlement_payout_status(
-                    guild_id=interaction.guild.id,
-                    guild_name=interaction.guild.name,
-                    actor_user_id=interaction.user.id,
-                    settlement_id=settlement_id,
-                    target_user_id=user_id,
-                    status="paid",
-                )
-                paid_count += 1
-                if final_result["closed"]:
-                    break
+            final_result = await self.service.set_settlement_payouts_paid_bulk(
+                guild_id=interaction.guild.id,
+                guild_name=interaction.guild.name,
+                actor_user_id=interaction.user.id,
+                settlement_id=settlement_id,
+                target_user_ids=target_user_ids,
+            )
         except ValueError as error:
             await interaction.edit_original_response(
-                content=(
-                    f"Se actualizaron {paid_count} pago(s) antes del error: {error}"
-                    if paid_count
-                    else str(error)
-                ),
+                content=str(error),
                 view=None,
             )
             return
+        paid_count = int(final_result["batch_paid_count"])
 
         if final_result is not None and final_result["closed"]:
             for activity_id in final_result["archived_activity_ids"]:
