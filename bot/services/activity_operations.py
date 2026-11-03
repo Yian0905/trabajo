@@ -154,6 +154,16 @@ class ActivityOperations(ServiceBase):
             )
             if activity is None:
                 raise ValueError("No encontré esa actividad en este servidor.")
+            if new_state == "archived" and activity.status in ("open", "closed"):
+                if not reason.strip():
+                    raise ValueError(
+                        "Indica el motivo para archivar una actividad que no se realizó."
+                    )
+                # Keep the internal cancelled state so reports exclude this activity
+                # from completed Silver distributions.
+                new_state = "cancelled"
+            if activity.status == "cancelled" and new_state == "archived":
+                raise ValueError("La actividad ya está archivada como no realizada.")
             if new_state not in _TRANSITIONS.get(activity.status, set()):
                 raise ValueError(
                     f"No se permite pasar de {activity.status} a {new_state}."
@@ -212,26 +222,16 @@ class ActivityOperations(ServiceBase):
         end_at: datetime | None,
     ) -> dict[str, object]:
         async with self.sessions() as session:
-            candidate_query = select(Activity).where(
-                Activity.guild_id == guild_id,
-                Activity.status.in_(("completed", "cancelled", "archived")),
-            )
-            active_query = select(func.count(Activity.id)).where(
-                Activity.guild_id == guild_id,
-                Activity.status.in_(("open", "closed")),
-            )
+            candidate_query = select(Activity).where(Activity.guild_id == guild_id)
             if start_at is not None:
                 candidate_query = candidate_query.where(Activity.starts_at >= start_at)
-                active_query = active_query.where(Activity.starts_at >= start_at)
             if end_at is not None:
                 candidate_query = candidate_query.where(Activity.starts_at < end_at)
-                active_query = active_query.where(Activity.starts_at < end_at)
             rows = list(
                 await session.scalars(
                     candidate_query.order_by(Activity.starts_at, Activity.id)
                 )
             )
-            active_count = await session.scalar(active_query)
             activity_ids = [row.id for row in rows]
             protected_ids: set[int] = set()
             if activity_ids:
@@ -250,19 +250,23 @@ class ActivityOperations(ServiceBase):
                     )
                 )
             eligible = [row for row in rows if row.id not in protected_ids]
+            status_counts: dict[str, int] = {}
+            for row in eligible:
+                status_counts[row.status] = status_counts.get(row.status, 0) + 1
             return {
                 "activities": [
                     {
                         "id": row.id,
                         "title": row.title,
                         "starts_at": row.starts_at,
+                        "status": row.status,
                         "discord_channel_id": row.discord_channel_id,
                         "discord_message_id": row.discord_message_id,
                     }
                     for row in eligible
                 ],
                 "protected_count": len(protected_ids),
-                "active_count": active_count or 0,
+                "status_counts": status_counts,
             }
 
     async def purge_inactive_activities(
@@ -291,13 +295,10 @@ class ActivityOperations(ServiceBase):
                 raise ValueError(
                     "El historial cambió desde la vista previa. Genera una nueva vista previa."
                 )
-            if any(
-                activity.status not in ("completed", "cancelled", "archived")
-                for activity in activities
-            ):
-                raise ValueError(
-                    "Solo se pueden eliminar actividades finalizadas, canceladas o archivadas."
-                )
+            # The preview may include every state. Keep this as a consistency
+            # check without excluding open or closed activities.
+            if any(activity.status not in {"open", "closed", "completed", "cancelled", "archived"} for activity in activities):
+                raise ValueError("Una actividad tiene un estado no reconocido; no se eliminó nada.")
             protected_ids = set(
                 await session.scalars(
                     select(SilverSettlementActivity.activity_id)
