@@ -73,6 +73,15 @@ def _parse_start_time(value: str) -> datetime:
     return starts_at
 
 
+def _exclusive_end_datetime(value: str) -> datetime:
+    parsed = _parse_datetime(value)
+    raw = value.strip()
+    time_part = raw.split("T", 1)[1] if "T" in raw else raw.split(maxsplit=1)[-1]
+    if "T" in raw and time_part.count(":") >= 2:
+        return parsed + timedelta(microseconds=1)
+    return parsed + timedelta(minutes=1)
+
+
 def _format_utc(value: datetime) -> str:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
@@ -146,6 +155,50 @@ class ActivityRoleView(discord.ui.View):
             button.callback = self._callback(int(role["slot_id"]))
             self.add_item(button)
 
+        if len(roles) <= 20:
+            manage_button = discord.ui.Button(
+                label="Gestionar",
+                emoji="⚙️",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"activity_manage:{activity_id}",
+                row=4,
+            )
+            manage_button.callback = self._manage_activity
+            self.add_item(manage_button)
+
+    async def _manage_activity(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Usa esta opción dentro del servidor.", ephemeral=True
+            )
+            return
+        if not await self.cog._authorized(
+            interaction, "activity.manage", self.activity_id
+        ):
+            await interaction.response.send_message(
+                "No tienes permiso para gestionar esta actividad.", ephemeral=True
+            )
+            return
+        activity = await self.cog.service.get_activity(
+            interaction.guild.id, self.activity_id
+        )
+        if activity is None:
+            await interaction.response.send_message(
+                "La actividad ya no existe.", ephemeral=True
+            )
+            return
+        if activity.status == "archived":
+            await interaction.response.send_message(
+                "Esta actividad ya está archivada.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            f"Gestionar **#{activity.id} {activity.title}** · "
+            f"{_activity_status_label(activity.status)}",
+            view=ActivityManagementView(self.cog, activity),
+            ephemeral=True,
+        )
+
     def _callback(self, role_slot_id: int):
         async def callback(interaction: discord.Interaction) -> None:
             if interaction.guild is None:
@@ -188,6 +241,166 @@ class ActivityRoleView(discord.ui.View):
                 response_message = f"Tu inscripción ahora está en **{selected_role}**."
             await interaction.followup.send(response_message, ephemeral=True)
         return callback
+
+
+class ActivityCancelModal(discord.ui.Modal, title="Cancelar actividad"):
+    reason = discord.ui.TextInput(
+        label="Motivo de cancelación",
+        placeholder="Indica por qué se cancela la actividad",
+        min_length=3,
+        max_length=500,
+        required=True,
+    )
+
+    def __init__(self, cog: "ActivityCog", activity_id: int) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.activity_id = activity_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await self.cog._apply_activity_state(
+            interaction,
+            self.activity_id,
+            "cancelled",
+            str(self.reason.value),
+        )
+
+
+class ActivityManagementView(discord.ui.View):
+    def __init__(self, cog: "ActivityCog", activity: Activity) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.activity_id = activity.id
+        if activity.status == "open":
+            self._add_state_button(
+                "Cerrar inscripciones", "closed", discord.ButtonStyle.primary
+            )
+            self._add_cancel_button()
+        elif activity.status == "closed":
+            self._add_state_button(
+                "Finalizar actividad", "completed", discord.ButtonStyle.success
+            )
+            self._add_cancel_button()
+        elif activity.status in ("completed", "cancelled"):
+            self._add_state_button(
+                "Archivar actividad", "archived", discord.ButtonStyle.secondary
+            )
+
+    def _add_state_button(
+        self, label: str, new_state: str, style: discord.ButtonStyle
+    ) -> None:
+        button = discord.ui.Button(label=label, style=style)
+
+        async def callback(interaction: discord.Interaction) -> None:
+            await self.cog._apply_activity_state(
+                interaction, self.activity_id, new_state
+            )
+
+        button.callback = callback
+        self.add_item(button)
+
+    def _add_cancel_button(self) -> None:
+        button = discord.ui.Button(
+            label="Cancelar actividad", style=discord.ButtonStyle.danger
+        )
+
+        async def callback(interaction: discord.Interaction) -> None:
+            await interaction.response.send_modal(
+                ActivityCancelModal(self.cog, self.activity_id)
+            )
+
+        button.callback = callback
+        self.add_item(button)
+
+
+class ActivityHistoryPurgeConfirmationView(discord.ui.View):
+    def __init__(
+        self, cog: "ActivityCog", activity_ids: list[int], owner_user_id: int
+    ) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.activity_ids = activity_ids
+        self.owner_user_id = owner_user_id
+
+    @discord.ui.button(
+        label="Eliminar historial permanentemente",
+        style=discord.ButtonStyle.danger,
+    )
+    async def confirm(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien preparó esta limpieza puede confirmarla.", ephemeral=True
+            )
+            return
+        if interaction.guild is None or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "Esta acción requiere permisos de administrador del servidor.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            deleted_posts = await self.cog.service.purge_inactive_activities(
+                guild_id=interaction.guild.id,
+                guild_name=interaction.guild.name,
+                actor_user_id=interaction.user.id,
+                activity_ids=self.activity_ids,
+            )
+        except ValueError as error:
+            await interaction.edit_original_response(
+                content=str(error), view=None
+            )
+            return
+        failed_posts = 0
+        for item in deleted_posts:
+            channel_id = item["discord_channel_id"]
+            message_id = item["discord_message_id"]
+            if not channel_id or not message_id:
+                continue
+            try:
+                channel = interaction.guild.get_channel(channel_id)
+                if channel is None:
+                    channel = await interaction.guild.fetch_channel(channel_id)
+                if not hasattr(channel, "fetch_message"):
+                    failed_posts += 1
+                    continue
+                message = await channel.fetch_message(message_id)
+                await message.delete()
+            except discord.NotFound:
+                continue
+            except discord.HTTPException:
+                failed_posts += 1
+                logger.exception(
+                    "No se pudo quitar el anuncio de la actividad eliminada #%s",
+                    item["id"],
+                )
+        result_message = (
+            f"Eliminé permanentemente {len(deleted_posts)} actividades y sus registros "
+            "relacionados. Los informes calculados ya no las incluirán."
+        )
+        if failed_posts:
+            result_message += (
+                f" No pude quitar {failed_posts} anuncio(s) de Discord; revísalos "
+                "porque sus botones ya no encontrarán la actividad."
+            )
+        await interaction.edit_original_response(
+            content=result_message, view=None
+        )
+
+    @discord.ui.button(label="Cancelar limpieza", style=discord.ButtonStyle.secondary)
+    async def cancel(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien preparó esta limpieza puede cancelarla.", ephemeral=True
+            )
+            return
+        await interaction.response.edit_message(
+            content="Limpieza cancelada. No se eliminó ningún dato.", view=None
+        )
 
 
 class AttendanceBulkView(discord.ui.View):
@@ -636,6 +849,22 @@ class ActivityCog(commands.Cog):
             for activity in activities
         ][:25]
 
+    async def _autocomplete_manageable_activity(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[int]]:
+        if interaction.guild is None:
+            return []
+        activities = await self.service.autocomplete_activities(
+            interaction.guild.id, str(current), include_archived=False
+        )
+        return [
+            app_commands.Choice(
+                name=f"#{activity.id} · {activity.title}"[:100],
+                value=activity.id,
+            )
+            for activity in activities
+        ][:25]
+
     async def _activity_embed(
         self, guild_id: int, activity: Activity
     ) -> discord.Embed:
@@ -956,7 +1185,14 @@ class ActivityCog(commands.Cog):
             app_commands.Choice(name="PvP", value="pvp"),
             app_commands.Choice(name="Mundo abierto", value="open_world"),
             app_commands.Choice(name="Recolección", value="gathering"),
-        ]
+        ],
+        estado=[
+            app_commands.Choice(name="Abiertas", value="open"),
+            app_commands.Choice(name="Cerradas", value="closed"),
+            app_commands.Choice(name="Finalizadas", value="completed"),
+            app_commands.Choice(name="Canceladas", value="cancelled"),
+            app_commands.Choice(name="Archivadas", value="archived"),
+        ],
     )
     @app_commands.describe(
         desde="Inicio UTC opcional, por ejemplo 2026-10-26 00:00.",
@@ -964,6 +1200,7 @@ class ActivityCog(commands.Cog):
         categoria="Filtra por tipo de actividad.",
         organizador="Filtra por quien creó la actividad.",
         participante="Filtra por un miembro inscrito.",
+        estado="Por defecto solo muestra abiertas y cerradas; elige un estado para consultar el historial.",
     )
     async def list_activities(
         self,
@@ -973,12 +1210,13 @@ class ActivityCog(commands.Cog):
         categoria: app_commands.Choice[str] | None = None,
         organizador: discord.Member | None = None,
         participante: discord.Member | None = None,
+        estado: app_commands.Choice[str] | None = None,
     ) -> None:
         guild = _guild(interaction)
         try:
             start_after = _parse_datetime(desde) if desde else None
             start_before = (
-                _parse_datetime(hasta) + timedelta(minutes=1) if hasta else None
+                _exclusive_end_datetime(hasta) if hasta else None
             )
             if start_after and start_before and start_after >= start_before:
                 raise ValueError("La fecha inicial debe ser anterior a la fecha final.")
@@ -989,6 +1227,7 @@ class ActivityCog(commands.Cog):
                 category=categoria.value if categoria else None,
                 leader_user_id=organizador.id if organizador else None,
                 participant_user_id=participante.id if participante else None,
+                status=estado.value if estado else None,
             )
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
@@ -1038,7 +1277,7 @@ class ActivityCog(commands.Cog):
                 end_inclusive = _parse_datetime(hasta)
                 if start_at > end_inclusive:
                     raise ValueError("La fecha inicial debe ser anterior o igual a la final.")
-                end_at = end_inclusive + timedelta(minutes=1)
+                end_at = _exclusive_end_datetime(hasta)
             else:
                 now = datetime.now(timezone.utc)
                 start_at = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1687,8 +1926,84 @@ class ActivityCog(commands.Cog):
         except (ValueError, discord.HTTPException) as error:
             await interaction.followup.send(str(error), ephemeral=True)
             return
+        await interaction.edit_original_response(view=None)
         await interaction.followup.send(
             f"Actividad #{activity.id}: **{_activity_status_label(activity.status)}**.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="historial_purgar",
+        description="Prepara la eliminación permanente del historial por periodo o completo.",
+    )
+    @app_commands.describe(
+        desde="Inicio UTC inclusivo, por ejemplo 2026-10-01 00:00. Déjalo vacío para todo el historial.",
+        hasta="Fin UTC inclusivo, por ejemplo 2026-10-31 23:59. Déjalo vacío para todo el historial.",
+    )
+    @app_commands.guild_only()
+    async def purge_activity_history(
+        self,
+        interaction: discord.Interaction,
+        desde: str | None = None,
+        hasta: str | None = None,
+    ) -> None:
+        if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "Esta acción requiere permisos de administrador del servidor.",
+                ephemeral=True,
+            )
+            return
+        if (desde is None) != (hasta is None):
+            await interaction.response.send_message(
+                "Indica ambas fechas o deja ambas vacías para revisar todo el historial.",
+                ephemeral=True,
+            )
+            return
+        guild = _guild(interaction)
+        try:
+            start_at = _parse_datetime(desde) if desde else None
+            end_at = _exclusive_end_datetime(hasta) if hasta else None
+            if start_at is not None and end_at is not None and start_at >= end_at:
+                raise ValueError("La fecha inicial debe ser anterior o igual a la final.")
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        preview = await self.service.preview_activity_purge(
+            guild.id, start_at, end_at
+        )
+        activities = preview["activities"]
+        if not activities:
+            await interaction.followup.send(
+                "No hay actividades elegibles para eliminar. "
+                f"Activas conservadas: {preview['active_count']}; "
+                f"protegidas por pagos: {preview['protected_count']}.",
+                ephemeral=True,
+            )
+            return
+        activity_ids = [int(item["id"]) for item in activities]
+        titles = "\n".join(
+            f"• #{item['id']} {item['title']}" for item in activities[:8]
+        )
+        more = len(activities) - 8
+        if more > 0:
+            titles += f"\n• y {more} actividad(es) más"
+        period = (
+            f"{_format_utc(start_at)} — {_format_utc(end_at - timedelta(microseconds=1))}"
+            if start_at is not None and end_at is not None
+            else "todo el historial"
+        )
+        await interaction.followup.send(
+            f"**Vista previa de limpieza** · {period}\n"
+            f"Se eliminarán **{len(activities)}** actividades finalizadas, canceladas "
+            f"o archivadas y sus registros de asistencia, roles, resultados, Silver y botín.\n"
+            f"Se conservarán {preview['active_count']} actividades abiertas/cerradas y "
+            f"{preview['protected_count']} actividades vinculadas a pagos abiertos o liquidados.\n\n"
+            f"{titles}\n\nLa auditoría permanecerá como registro de la eliminación. "
+            "Confirma para borrar permanentemente.",
+            view=ActivityHistoryPurgeConfirmationView(
+                self, activity_ids, interaction.user.id
+            ),
             ephemeral=True,
         )
 
@@ -1696,7 +2011,7 @@ class ActivityCog(commands.Cog):
         name="actividad_estado",
         description="Cambia el estado de una actividad.",
     )
-    @app_commands.autocomplete(actividad=_autocomplete_activity)
+    @app_commands.autocomplete(actividad=_autocomplete_manageable_activity)
     @app_commands.choices(
         estado=[
             app_commands.Choice(name="Cerrar inscripciones", value="closed"),
