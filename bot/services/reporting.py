@@ -65,9 +65,14 @@ class ReportingOperations(ServiceBase):
         category: str | None = None,
         leader_user_id: int | None = None,
         participant_user_id: int | None = None,
+        status: str | None = None,
         limit: int = 10,
     ) -> list[Activity]:
         statement = select(Activity).where(Activity.guild_id == guild_id)
+        if status is None:
+            statement = statement.where(Activity.status.in_(("open", "closed")))
+        else:
+            statement = statement.where(Activity.status == status)
         if start_after is not None:
             statement = statement.where(Activity.starts_at >= start_after)
         if start_before is not None:
