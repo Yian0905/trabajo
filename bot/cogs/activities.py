@@ -77,7 +77,7 @@ def _exclusive_end_datetime(value: str) -> datetime:
     parsed = _parse_datetime(value)
     raw = value.strip()
     time_part = raw.split("T", 1)[1] if "T" in raw else raw.split(maxsplit=1)[-1]
-    if "T" in raw and time_part.count(":") >= 2:
+    if time_part.count(":") >= 2:
         return parsed + timedelta(microseconds=1)
     return parsed + timedelta(minutes=1)
 
@@ -1292,6 +1292,9 @@ class ActivityCog(commands.Cog):
         report = await self.service.silver_distribution_report(
             guild.id, start_at, end_at, porcentaje_gremio
         )
+        activity_statuses = await self.service.activity_status_summary(
+            guild.id, start_at, end_at
+        )
         activity_reports = report["activities"]
         participants = report["participants"]
         user_ids = set(participants)
@@ -1328,6 +1331,17 @@ class ActivityCog(commands.Cog):
         )
         summary_embed.add_field(name="Para repartir", value=f"**{distributed:,}**", inline=True)
         summary_embed.add_field(name="Actividades", value=str(len(activity_reports)), inline=True)
+        summary_embed.add_field(
+            name="Estados en el periodo",
+            value=(
+                f"Abiertas {activity_statuses['open']} · "
+                f"Cerradas {activity_statuses['closed']} · "
+                f"Finalizadas {activity_statuses['completed']} · "
+                f"Canceladas {activity_statuses['cancelled']} · "
+                f"Archivadas {activity_statuses['archived']}"
+            ),
+            inline=False,
+        )
         summary_embed.add_field(name="Sin repartir", value=f"{unassigned:,}", inline=True)
         summary_embed.add_field(
             name="Ya liquidadas", value=str(report["already_settled"]), inline=True
