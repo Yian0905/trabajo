@@ -2035,6 +2035,9 @@ class ActivityCog(commands.Cog):
             app_commands.Choice(name="Archivar actividad", value="archived"),
         ]
     )
+    @app_commands.describe(
+        motivo="Obligatorio si archivas una actividad abierta o cerrada que no se realizó."
+    )
     @app_commands.guild_only()
     async def set_activity_state(
         self,
