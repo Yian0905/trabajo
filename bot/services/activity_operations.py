@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import String, cast, delete, or_, select, update
+from sqlalchemy import String, cast, delete, func, or_, select, update
 
 from bot.models import (
     Activity,
@@ -13,7 +13,6 @@ from bot.models import (
     Enrollment,
     GameRole,
     Attendance,
-    Enrollment,
     ItemMovement,
     SilverSettlement,
     SilverSettlementActivity,
