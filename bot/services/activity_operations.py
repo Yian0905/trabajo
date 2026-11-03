@@ -1,15 +1,22 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import String, cast, or_, select, update
+from sqlalchemy import String, cast, delete, or_, select, update
 
 from bot.models import (
     Activity,
+    ActivityCashFlow,
     ActivityComposition,
     ActivityCompositionRole,
+    ActivityLoot,
     ActivityResult,
     ActivityRoleSlot,
     Enrollment,
     GameRole,
+    Attendance,
+    Enrollment,
+    ItemMovement,
+    SilverSettlement,
+    SilverSettlementActivity,
 )
 from bot.services.common import ServiceBase, _normalized_name, _snapshot
 from bot.services.constants import ACTIVITY_CATEGORIES, _TRANSITIONS
@@ -199,6 +206,184 @@ class ActivityOperations(ServiceBase):
             )
             return activity
 
+    async def preview_activity_purge(
+        self,
+        guild_id: int,
+        start_at: datetime,
+        end_at: datetime,
+    ) -> dict[str, object]:
+        async with self.sessions() as session:
+            rows = list(
+                await session.scalars(
+                    select(Activity)
+                    .where(
+                        Activity.guild_id == guild_id,
+                        Activity.starts_at >= start_at,
+                        Activity.starts_at < end_at,
+                        Activity.status.in_(("completed", "cancelled", "archived")),
+                    )
+                    .order_by(Activity.starts_at, Activity.id)
+                )
+            )
+            activity_ids = [row.id for row in rows]
+            if not activity_ids:
+                return {"activities": [], "protected_count": 0, "active_count": 0}
+            protected_ids = set(
+                await session.scalars(
+                    select(SilverSettlementActivity.activity_id)
+                    .join(
+                        SilverSettlement,
+                        SilverSettlementActivity.settlement_id == SilverSettlement.id,
+                    )
+                    .where(
+                        SilverSettlement.guild_id == guild_id,
+                        SilverSettlementActivity.activity_id.in_(activity_ids),
+                        SilverSettlement.status.in_(("open", "closed")),
+                    )
+                )
+            )
+            active_count = await session.scalar(
+                select(func.count(Activity.id)).where(
+                    Activity.guild_id == guild_id,
+                    Activity.starts_at >= start_at,
+                    Activity.starts_at < end_at,
+                    Activity.status.in_(("open", "closed")),
+                )
+            )
+            eligible = [row for row in rows if row.id not in protected_ids]
+            return {
+                "activities": [
+                    {
+                        "id": row.id,
+                        "title": row.title,
+                        "starts_at": row.starts_at,
+                        "discord_channel_id": row.discord_channel_id,
+                        "discord_message_id": row.discord_message_id,
+                    }
+                    for row in eligible
+                ],
+                "protected_count": len(protected_ids),
+                "active_count": active_count or 0,
+            }
+
+    async def purge_inactive_activities(
+        self,
+        *,
+        guild_id: int,
+        guild_name: str,
+        actor_user_id: int,
+        activity_ids: list[int],
+    ) -> list[dict[str, int | None]]:
+        ids = list(dict.fromkeys(activity_ids))
+        if not ids:
+            return []
+        async with self.sessions() as session, session.begin():
+            actor = await self._ensure_member(
+                session, guild_id, guild_name, actor_user_id
+            )
+            activities = list(
+                await session.scalars(
+                    select(Activity)
+                    .where(Activity.guild_id == guild_id, Activity.id.in_(ids))
+                    .with_for_update()
+                )
+            )
+            if len(activities) != len(ids):
+                raise ValueError(
+                    "El historial cambió desde la vista previa. Genera una nueva vista previa."
+                )
+            if any(
+                activity.status not in ("completed", "cancelled", "archived")
+                for activity in activities
+            ):
+                raise ValueError(
+                    "Solo se pueden eliminar actividades finalizadas, canceladas o archivadas."
+                )
+            protected_ids = set(
+                await session.scalars(
+                    select(SilverSettlementActivity.activity_id)
+                    .join(
+                        SilverSettlement,
+                        SilverSettlementActivity.settlement_id == SilverSettlement.id,
+                    )
+                    .where(
+                        SilverSettlement.guild_id == guild_id,
+                        SilverSettlementActivity.activity_id.in_(ids),
+                        SilverSettlement.status.in_(("open", "closed")),
+                    )
+                )
+            )
+            if protected_ids:
+                raise ValueError(
+                    "No se eliminó nada: una o más actividades están vinculadas "
+                    "a una cuenta de pago abierta o liquidada."
+                )
+            cancelled_settlement_ids = list(
+                await session.scalars(
+                    select(SilverSettlementActivity.settlement_id)
+                    .join(
+                        SilverSettlement,
+                        SilverSettlementActivity.settlement_id == SilverSettlement.id,
+                    )
+                    .where(
+                        SilverSettlement.guild_id == guild_id,
+                        SilverSettlementActivity.activity_id.in_(ids),
+                        SilverSettlement.status == "cancelled",
+                    )
+                    .distinct()
+                )
+            )
+            loot_ids = select(ActivityLoot.id).where(ActivityLoot.activity_id.in_(ids))
+            enrollment_ids = select(Enrollment.id).where(Enrollment.activity_id.in_(ids))
+            if cancelled_settlement_ids:
+                await session.execute(
+                    delete(SilverSettlementActivity).where(
+                        SilverSettlementActivity.activity_id.in_(ids),
+                        SilverSettlementActivity.settlement_id.in_(cancelled_settlement_ids),
+                    )
+                )
+            await session.execute(
+                delete(ItemMovement).where(ItemMovement.activity_loot_id.in_(loot_ids))
+            )
+            await session.execute(delete(ActivityLoot).where(ActivityLoot.activity_id.in_(ids)))
+            await session.execute(
+                delete(Attendance).where(Attendance.enrollment_id.in_(enrollment_ids))
+            )
+            await session.execute(delete(Enrollment).where(Enrollment.activity_id.in_(ids)))
+            await session.execute(
+                delete(ActivityRoleSlot).where(ActivityRoleSlot.activity_id.in_(ids))
+            )
+            await session.execute(delete(ActivityResult).where(ActivityResult.activity_id.in_(ids)))
+            await session.execute(
+                delete(ActivityCashFlow).where(ActivityCashFlow.activity_id.in_(ids))
+            )
+            for activity in activities:
+                await self._audit(
+                    session,
+                    guild_id=guild_id,
+                    actor_id=actor.id,
+                    action="activity.purged",
+                    entity_type="activity",
+                    entity_id=activity.id,
+                    before=_snapshot(
+                        title=activity.title,
+                        starts_at=activity.starts_at,
+                        status=activity.status,
+                    ),
+                    after=None,
+                    reason="Eliminación permanente desde limpieza de historial.",
+                )
+            result = [
+                {
+                    "id": activity.id,
+                    "discord_channel_id": activity.discord_channel_id,
+                    "discord_message_id": activity.discord_message_id,
+                }
+                for activity in activities
+            ]
+            await session.execute(delete(Activity).where(Activity.guild_id == guild_id, Activity.id.in_(ids)))
+            return result
+
     async def get_activity(self, guild_id: int, activity_id: int) -> Activity | None:
         async with self.sessions() as session:
             return await session.scalar(
@@ -246,9 +431,16 @@ class ActivityOperations(ServiceBase):
             )
 
     async def autocomplete_activities(
-        self, guild_id: int, current: str, limit: int = 25
+        self,
+        guild_id: int,
+        current: str,
+        limit: int = 25,
+        *,
+        include_archived: bool = True,
     ) -> list[Activity]:
         query = select(Activity).where(Activity.guild_id == guild_id)
+        if not include_archived:
+            query = query.where(Activity.status != "archived")
         term = str(current).strip().lstrip("#").casefold()
         if term:
             filters = [Activity.title.ilike(f"%{term}%")]
