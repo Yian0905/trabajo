@@ -97,6 +97,28 @@ class ReportingOperations(ServiceBase):
             result = await session.scalars(statement)
             return list(result)
 
+    async def activity_status_summary(
+        self, guild_id: int, start_at: datetime, end_at: datetime
+    ) -> dict[str, int]:
+        async with self.sessions() as session:
+            rows = await session.execute(
+                select(Activity.status, func.count(Activity.id))
+                .where(
+                    Activity.guild_id == guild_id,
+                    Activity.starts_at >= start_at,
+                    Activity.starts_at < end_at,
+                )
+                .group_by(Activity.status)
+            )
+            counts = dict(rows.all())
+            return {
+                "open": counts.get("open", 0),
+                "closed": counts.get("closed", 0),
+                "completed": counts.get("completed", 0),
+                "cancelled": counts.get("cancelled", 0),
+                "archived": counts.get("archived", 0),
+            }
+
     async def weekly_report(
         self, guild_id: int, start_at: datetime, end_at: datetime
     ) -> dict[str, int]:
