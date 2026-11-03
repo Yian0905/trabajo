@@ -234,8 +234,9 @@ class ActivityOperations(ServiceBase):
             )
             activity_ids = [row.id for row in rows]
             protected_ids: set[int] = set()
-            if activity_ids:
-                protected_ids = set(
+            for offset in range(0, len(activity_ids), 400):
+                chunk_ids = activity_ids[offset : offset + 400]
+                protected_ids.update(
                     await session.scalars(
                         select(SilverSettlementActivity.activity_id)
                         .join(
@@ -244,7 +245,7 @@ class ActivityOperations(ServiceBase):
                         )
                         .where(
                             SilverSettlement.guild_id == guild_id,
-                            SilverSettlementActivity.activity_id.in_(activity_ids),
+                            SilverSettlementActivity.activity_id.in_(chunk_ids),
                             SilverSettlement.status.in_(("open", "closed")),
                         )
                     )
@@ -476,7 +477,9 @@ class ActivityOperations(ServiceBase):
     ) -> list[Activity]:
         query = select(Activity).where(Activity.guild_id == guild_id)
         if not include_archived:
-            query = query.where(Activity.status != "archived")
+            query = query.where(
+                Activity.status.notin_(("archived", "cancelled"))
+            )
         term = str(current).strip().lstrip("#").casefold()
         if term:
             filters = [Activity.title.ilike(f"%{term}%")]
