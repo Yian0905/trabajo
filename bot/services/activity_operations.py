@@ -208,20 +208,27 @@ class ActivityOperations(ServiceBase):
     async def preview_activity_purge(
         self,
         guild_id: int,
-        start_at: datetime,
-        end_at: datetime,
+        start_at: datetime | None,
+        end_at: datetime | None,
     ) -> dict[str, object]:
         async with self.sessions() as session:
+            candidate_query = select(Activity).where(
+                Activity.guild_id == guild_id,
+                Activity.status.in_(("completed", "cancelled", "archived")),
+            )
+            active_query = select(func.count(Activity.id)).where(
+                Activity.guild_id == guild_id,
+                Activity.status.in_(("open", "closed")),
+            )
+            if start_at is not None:
+                candidate_query = candidate_query.where(Activity.starts_at >= start_at)
+                active_query = active_query.where(Activity.starts_at >= start_at)
+            if end_at is not None:
+                candidate_query = candidate_query.where(Activity.starts_at < end_at)
+                active_query = active_query.where(Activity.starts_at < end_at)
             rows = list(
                 await session.scalars(
-                    select(Activity)
-                    .where(
-                        Activity.guild_id == guild_id,
-                        Activity.starts_at >= start_at,
-                        Activity.starts_at < end_at,
-                        Activity.status.in_(("completed", "cancelled", "archived")),
-                    )
-                    .order_by(Activity.starts_at, Activity.id)
+                    candidate_query.order_by(Activity.starts_at, Activity.id)
                 )
             )
             activity_ids = [row.id for row in rows]
@@ -241,14 +248,7 @@ class ActivityOperations(ServiceBase):
                     )
                 )
             )
-            active_count = await session.scalar(
-                select(func.count(Activity.id)).where(
-                    Activity.guild_id == guild_id,
-                    Activity.starts_at >= start_at,
-                    Activity.starts_at < end_at,
-                    Activity.status.in_(("open", "closed")),
-                )
-            )
+            active_count = await session.scalar(active_query)
             eligible = [row for row in rows if row.id not in protected_ids]
             return {
                 "activities": [
