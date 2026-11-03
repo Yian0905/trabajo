@@ -93,7 +93,7 @@ def _activity_status_label(status: str) -> str:
         "open": "Abierta",
         "closed": "Cerrada · inscripciones cerradas",
         "completed": "Finalizada",
-        "cancelled": "Cancelada",
+        "cancelled": "Archivada · no realizada",
         "archived": "Archivada",
     }.get(status, status)
 
@@ -187,7 +187,7 @@ class ActivityRoleView(discord.ui.View):
                 "La actividad ya no existe.", ephemeral=True
             )
             return
-        if activity.status == "archived":
+        if activity.status in ("archived", "cancelled"):
             await interaction.response.send_message(
                 "Esta actividad ya está archivada.", ephemeral=True
             )
@@ -243,10 +243,12 @@ class ActivityRoleView(discord.ui.View):
         return callback
 
 
-class ActivityCancelModal(discord.ui.Modal, title="Cancelar actividad"):
+class ActivityArchiveReasonModal(
+    discord.ui.Modal, title="Archivar actividad sin realizarse"
+):
     reason = discord.ui.TextInput(
-        label="Motivo de cancelación",
-        placeholder="Indica por qué se cancela la actividad",
+        label="Motivo para archivar",
+        placeholder="Indica por qué no se realizó la actividad",
         min_length=3,
         max_length=500,
         required=True,
@@ -261,7 +263,7 @@ class ActivityCancelModal(discord.ui.Modal, title="Cancelar actividad"):
         await self.cog._apply_activity_state(
             interaction,
             self.activity_id,
-            "cancelled",
+            "archived",
             str(self.reason.value),
         )
 
@@ -275,13 +277,13 @@ class ActivityManagementView(discord.ui.View):
             self._add_state_button(
                 "Cerrar inscripciones", "closed", discord.ButtonStyle.primary
             )
-            self._add_cancel_button()
+            self._add_archive_without_completion_button()
         elif activity.status == "closed":
             self._add_state_button(
                 "Finalizar actividad", "completed", discord.ButtonStyle.success
             )
-            self._add_cancel_button()
-        elif activity.status in ("completed", "cancelled"):
+            self._add_archive_without_completion_button()
+        elif activity.status == "completed":
             self._add_state_button(
                 "Archivar actividad", "archived", discord.ButtonStyle.secondary
             )
@@ -299,14 +301,14 @@ class ActivityManagementView(discord.ui.View):
         button.callback = callback
         self.add_item(button)
 
-    def _add_cancel_button(self) -> None:
+    def _add_archive_without_completion_button(self) -> None:
         button = discord.ui.Button(
-            label="Cancelar actividad", style=discord.ButtonStyle.danger
+            label="Archivar sin realizar", style=discord.ButtonStyle.danger
         )
 
         async def callback(interaction: discord.Interaction) -> None:
             await interaction.response.send_modal(
-                ActivityCancelModal(self.cog, self.activity_id)
+                ActivityArchiveReasonModal(self.cog, self.activity_id)
             )
 
         button.callback = callback
@@ -1190,7 +1192,7 @@ class ActivityCog(commands.Cog):
             app_commands.Choice(name="Abiertas", value="open"),
             app_commands.Choice(name="Cerradas", value="closed"),
             app_commands.Choice(name="Finalizadas", value="completed"),
-            app_commands.Choice(name="Canceladas", value="cancelled"),
+            app_commands.Choice(name="Archivadas sin realizarse", value="cancelled"),
             app_commands.Choice(name="Archivadas", value="archived"),
         ],
     )
@@ -1337,7 +1339,7 @@ class ActivityCog(commands.Cog):
                 f"Abiertas {activity_statuses['open']} · "
                 f"Cerradas {activity_statuses['closed']} · "
                 f"Finalizadas {activity_statuses['completed']} · "
-                f"Canceladas {activity_statuses['cancelled']} · "
+                f"Archivadas sin realizar {activity_statuses['cancelled']} · "
                 f"Archivadas {activity_statuses['archived']}"
             ),
             inline=False,
@@ -1938,7 +1940,7 @@ class ActivityCog(commands.Cog):
 
     @app_commands.command(
         name="historial_purgar",
-        description="Prepara la eliminación permanente del historial por periodo o completo.",
+        description="Prepara la eliminación permanente de actividades por periodo o completa.",
     )
     @app_commands.describe(
         desde="Inicio UTC inclusivo, por ejemplo 2026-10-01 00:00. Déjalo vacío para todo el historial.",
@@ -1980,9 +1982,9 @@ class ActivityCog(commands.Cog):
         activities = preview["activities"]
         if not activities:
             await interaction.followup.send(
-                "No hay actividades elegibles para eliminar. "
-                f"Activas conservadas: {preview['active_count']}; "
-                f"protegidas por pagos: {preview['protected_count']}.",
+                "No hay actividades para eliminar. "
+                f"Protegidas por cuentas de pago abiertas/liquidadas: "
+                f"{preview['protected_count']}.",
                 ephemeral=True,
             )
             return
@@ -1998,12 +2000,21 @@ class ActivityCog(commands.Cog):
             if start_at is not None and end_at is not None
             else "todo el historial"
         )
+        status_counts = preview["status_counts"]
+        state_summary = (
+            f"Abiertas {status_counts.get('open', 0)} · "
+            f"Cerradas {status_counts.get('closed', 0)} · "
+            f"Finalizadas {status_counts.get('completed', 0)} · "
+            f"Archivadas sin realizar {status_counts.get('cancelled', 0)} · "
+            f"Archivadas {status_counts.get('archived', 0)}"
+        )
         await interaction.followup.send(
             f"**Vista previa de limpieza** · {period}\n"
-            f"Se eliminarán **{len(activities)}** actividades finalizadas, canceladas "
-            f"o archivadas y sus registros de asistencia, roles, resultados, Silver y botín.\n"
-            f"Se conservarán {preview['active_count']} actividades abiertas/cerradas y "
-            f"{preview['protected_count']} actividades vinculadas a pagos abiertos o liquidados.\n\n"
+            f"Se eliminarán **{len(activities)}** actividades de todos los estados "
+            "y sus inscripciones, asistencia, resultados, Silver, botín y movimientos.\n"
+            f"Estados incluidos: {state_summary}.\n"
+            f"Se conservarán {preview['protected_count']} actividades vinculadas "
+            "a cuentas de pago abiertas o liquidadas.\n\n"
             f"{titles}\n\nLa auditoría permanecerá como registro de la eliminación. "
             "Confirma para borrar permanentemente.",
             view=ActivityHistoryPurgeConfirmationView(
@@ -2014,16 +2025,18 @@ class ActivityCog(commands.Cog):
 
     @app_commands.command(
         name="actividad_estado",
-        description="Cambia el estado de una actividad.",
+        description="Cierra, finaliza o archiva una actividad.",
     )
     @app_commands.autocomplete(actividad=_autocomplete_manageable_activity)
     @app_commands.choices(
         estado=[
             app_commands.Choice(name="Cerrar inscripciones", value="closed"),
             app_commands.Choice(name="Finalizar actividad", value="completed"),
-            app_commands.Choice(name="Cancelar actividad", value="cancelled"),
             app_commands.Choice(name="Archivar actividad", value="archived"),
         ]
+    )
+    @app_commands.describe(
+        motivo="Obligatorio si archivas una actividad abierta o cerrada que no se realizó."
     )
     @app_commands.guild_only()
     async def set_activity_state(
