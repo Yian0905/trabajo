@@ -1944,6 +1944,7 @@ class ActivityCog(commands.Cog):
         desde="Inicio UTC inclusivo, por ejemplo 2026-10-01 00:00. Déjalo vacío para todo el historial.",
         hasta="Fin UTC inclusivo, por ejemplo 2026-10-31 23:59. Déjalo vacío para todo el historial.",
     )
+    @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
     async def purge_activity_history(
         self,
