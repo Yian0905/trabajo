@@ -2033,11 +2033,15 @@ class ActivityCog(commands.Cog):
         except (ValueError, discord.HTTPException) as error:
             await interaction.followup.send(str(error), ephemeral=True)
             return
-        await interaction.edit_original_response(view=None)
-        await interaction.followup.send(
-            f"Actividad #{activity.id}: **{_activity_status_label(activity.status)}**.",
-            ephemeral=True,
+        confirmation = (
+            f"Actividad #{activity.id}: **{_activity_status_label(activity.status)}**."
         )
+        if interaction.message is None:
+            await interaction.edit_original_response(
+                content=confirmation, view=None
+            )
+            return
+        await interaction.followup.send(confirmation, ephemeral=True)
 
     @app_commands.command(
         name="historial_purgar",
