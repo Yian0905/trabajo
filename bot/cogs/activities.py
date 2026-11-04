@@ -111,11 +111,12 @@ class ActivityRoleView(discord.ui.View):
         activity_id: int,
         roles: list[dict[str, object]],
         *,
-        is_open: bool = True,
+        status: str = "open",
     ) -> None:
         super().__init__(timeout=None)
         self.cog = cog
         self.activity_id = activity_id
+        self.status = status
         for index, role in enumerate(roles):
             occupied = len(role["user_ids"])
             capacity = int(role["capacity"])
@@ -149,34 +150,62 @@ class ActivityRoleView(discord.ui.View):
                     else discord.ButtonStyle.primary
                 ),
                 custom_id=f"activity_role:{activity_id}:{role['slot_id']}",
-                disabled=not is_open,
+                disabled=status != "open",
                 row=index // 5,
             )
             button.callback = self._callback(int(role["slot_id"]))
             self.add_item(button)
 
         if len(roles) <= 20:
-            manage_button = discord.ui.Button(
-                label="Gestionar",
-                emoji="⚙️",
-                style=discord.ButtonStyle.secondary,
-                custom_id=f"activity_manage:{activity_id}",
-                row=4,
-            )
-            manage_button.callback = self._manage_activity
-            self.add_item(manage_button)
+            self._add_activity_action(activity_id, "Cerrar", "open")
+            self._add_activity_action(activity_id, "Finalizar", "closed")
+            self._add_activity_action(activity_id, "Silver", "completed")
 
-    async def _manage_activity(self, interaction: discord.Interaction) -> None:
+    def _add_activity_action(
+        self, activity_id: int, label: str, available_status: str
+    ) -> None:
+        if self.status != available_status:
+            return
+        if available_status == "open":
+            custom_id = f"activity_close:{activity_id}"
+            callback = self._close_activity
+            style = discord.ButtonStyle.primary
+        elif available_status == "closed":
+            custom_id = f"activity_finalize:{activity_id}"
+            callback = self._finalize_activity
+            style = discord.ButtonStyle.success
+        else:
+            custom_id = f"activity_silver:{activity_id}"
+            callback = self._record_silver
+            style = discord.ButtonStyle.secondary
+        button = discord.ui.Button(
+            label=label, style=style, custom_id=custom_id, row=4
+        )
+        button.callback = callback
+        self.add_item(button)
+
+    async def _close_activity(self, interaction: discord.Interaction) -> None:
+        await self.cog._apply_activity_state(
+            interaction, self.activity_id, "closed"
+        )
+
+    async def _finalize_activity(self, interaction: discord.Interaction) -> None:
+        await self.cog._apply_activity_state(
+            interaction, self.activity_id, "completed"
+        )
+
+    async def _record_silver(self, interaction: discord.Interaction) -> None:
         if interaction.guild is None:
             await interaction.response.send_message(
-                "Usa esta opción dentro del servidor.", ephemeral=True
+                "Usa este botón dentro del servidor.", ephemeral=True
             )
             return
         if not await self.cog._authorized(
-            interaction, "activity.manage", self.activity_id
+            interaction, "activity.economy", self.activity_id
         ):
             await interaction.response.send_message(
-                "No tienes permiso para gestionar esta actividad.", ephemeral=True
+                "No tienes permiso para registrar Silver en esta actividad.",
+                ephemeral=True,
             )
             return
         activity = await self.cog.service.get_activity(
@@ -187,16 +216,14 @@ class ActivityRoleView(discord.ui.View):
                 "La actividad ya no existe.", ephemeral=True
             )
             return
-        if activity.status in ("archived", "cancelled"):
+        if activity.status != "completed":
             await interaction.response.send_message(
-                "Esta actividad ya está archivada.", ephemeral=True
+                "Finaliza la actividad antes de registrar el Silver.",
+                ephemeral=True,
             )
             return
-        await interaction.response.send_message(
-            f"Gestionar **#{activity.id} {activity.title}** · "
-            f"{_activity_status_label(activity.status)}",
-            view=ActivityManagementView(self.cog, activity),
-            ephemeral=True,
+        await interaction.response.send_modal(
+            ActivitySilverModal(self.cog, self.activity_id)
         )
 
     def _callback(self, role_slot_id: int):
@@ -226,7 +253,7 @@ class ActivityRoleView(discord.ui.View):
             await interaction.edit_original_response(
                 embed=await self.cog._activity_embed(interaction.guild.id, activity),
                 view=self.cog._role_view(
-                    self.activity_id, roles, is_open=activity.status == "open"
+                    self.activity_id, roles, status=activity.status
                 ),
             )
             selected_role = next(
@@ -241,6 +268,74 @@ class ActivityRoleView(discord.ui.View):
                 response_message = f"Tu inscripción ahora está en **{selected_role}**."
             await interaction.followup.send(response_message, ephemeral=True)
         return callback
+
+
+class ActivitySilverModal(discord.ui.Modal, title="Registrar Silver"):
+    amount = discord.ui.TextInput(
+        label="Silver generado en la actividad",
+        placeholder="Ejemplo: 1250000",
+        min_length=1,
+        max_length=10,
+        required=True,
+    )
+
+    def __init__(self, cog: "ActivityCog", activity_id: int) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.activity_id = activity_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Usa este formulario dentro del servidor.", ephemeral=True
+            )
+            return
+        if not await self.cog._authorized(
+            interaction, "activity.economy", self.activity_id
+        ):
+            await interaction.response.send_message(
+                "No tienes permiso para registrar Silver en esta actividad.",
+                ephemeral=True,
+            )
+            return
+        raw_amount = str(self.amount.value).strip()
+        if not raw_amount.isdigit():
+            await interaction.response.send_message(
+                "Escribe el Silver como un número entero, sin separadores.",
+                ephemeral=True,
+            )
+            return
+        amount = int(raw_amount)
+        if not 1 <= amount <= 2_000_000_000:
+            await interaction.response.send_message(
+                "El monto debe estar entre 1 y 2.000.000.000 Silver.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await self.cog.service.record_activity_silver(
+                guild_id=interaction.guild.id,
+                guild_name=interaction.guild.name,
+                actor_user_id=interaction.user.id,
+                activity_id=self.activity_id,
+                amount=amount,
+            )
+        except ValueError as error:
+            await interaction.edit_original_response(content=str(error))
+            return
+        try:
+            await self.cog._refresh_activity_post(
+                interaction.guild.id, self.activity_id
+            )
+        except discord.HTTPException:
+            logger.exception(
+                "Se guardó el Silver, pero no se actualizó la tarjeta de actividad #%s",
+                self.activity_id,
+            )
+        await interaction.edit_original_response(
+            content=f"Silver de la actividad #{self.activity_id} guardado: **{amount:,}**."
+        )
 
 
 class ActivityArchiveReasonModal(
@@ -960,9 +1055,9 @@ class ActivityCog(commands.Cog):
         return embed
 
     def _role_view(
-        self, activity_id: int, roles: list[dict[str, object]], *, is_open: bool = True
+        self, activity_id: int, roles: list[dict[str, object]], *, status: str = "open"
     ) -> "ActivityRoleView":
-        return ActivityRoleView(self, activity_id, roles, is_open=is_open)
+        return ActivityRoleView(self, activity_id, roles, status=status)
 
     async def _refresh_activity_post(self, guild_id: int, activity_id: int) -> None:
         activity = await self.service.get_activity(guild_id, activity_id)
@@ -977,7 +1072,7 @@ class ActivityCog(commands.Cog):
         )
         await message.edit(
             embed=await self._activity_embed(guild_id, activity),
-            view=self._role_view(activity.id, roles, is_open=activity.status == "open"),
+            view=self._role_view(activity.id, roles, status=activity.status),
         )
 
     @commands.Cog.listener()
@@ -993,8 +1088,12 @@ class ActivityCog(commands.Cog):
                 roles = await self.service.role_signup_overview(
                     guild_id=guild.id, activity_id=activity_id
                 )
-                if roles:
-                    self.bot.add_view(self._role_view(activity_id, roles), message_id=message_id)
+                activity = await self.service.get_activity(guild.id, activity_id)
+                if roles and activity is not None:
+                    self.bot.add_view(
+                        self._role_view(activity_id, roles, status=activity.status),
+                        message_id=message_id,
+                    )
 
     @app_commands.command(name="rol_juego_crear", description="Crea un rol de Albion para las actividades.")
     @app_commands.guild_only()
