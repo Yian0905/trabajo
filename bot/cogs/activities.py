@@ -156,7 +156,7 @@ class ActivityRoleView(discord.ui.View):
             button.callback = self._callback(int(role["slot_id"]))
             self.add_item(button)
 
-        if len(roles) <= 20:
+        if len(roles) <= 20 and self.status in {"open", "closed", "completed"}:
             self._add_activity_action(activity_id, "Cerrar", "open")
             self._add_activity_action(activity_id, "Finalizar", "closed")
             self._add_activity_action(activity_id, "Silver", "completed")
@@ -164,8 +164,6 @@ class ActivityRoleView(discord.ui.View):
     def _add_activity_action(
         self, activity_id: int, label: str, available_status: str
     ) -> None:
-        if self.status != available_status:
-            return
         if available_status == "open":
             custom_id = f"activity_close:{activity_id}"
             callback = self._close_activity
@@ -179,7 +177,11 @@ class ActivityRoleView(discord.ui.View):
             callback = self._record_silver
             style = discord.ButtonStyle.secondary
         button = discord.ui.Button(
-            label=label, style=style, custom_id=custom_id, row=4
+            label=label,
+            style=style,
+            custom_id=custom_id,
+            disabled=self.status != available_status,
+            row=4,
         )
         button.callback = callback
         self.add_item(button)
