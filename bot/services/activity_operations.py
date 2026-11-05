@@ -13,6 +13,7 @@ from bot.models import (
     ActivityRoleSlot,
     Enrollment,
     GameRole,
+    GuildMember,
     Attendance,
     ItemMovement,
     SilverSettlementPayout,
@@ -28,23 +29,17 @@ class PurgeActivityPreviewItem(TypedDict):
     title: str
     starts_at: datetime
     status: str
+    creator_user_id: int | None
     discord_channel_id: int | None
     discord_message_id: int | None
 
 
-class ProtectedPurgeActivity(TypedDict):
-    id: int
-    title: str
-    settlement_id: int
-    settlement_status: str
-    unpaid_count: int
-    payout_count: int
-
-
 class ActivityPurgePreview(TypedDict):
     activities: list[PurgeActivityPreviewItem]
-    protected_count: int
-    protected_activities: list[ProtectedPurgeActivity]
+    settlement_ids: list[int]
+    settlement_count: int
+    open_settlement_count: int
+    unpaid_payout_count: int
     status_counts: dict[str, int]
 
 
@@ -249,43 +244,248 @@ class ActivityOperations(ServiceBase):
         end_at: datetime | None,
     ) -> ActivityPurgePreview:
         async with self.sessions() as session:
-            candidate_query = select(Activity).where(Activity.guild_id == guild_id)
+            candidate_query = select(Activity.id).where(Activity.guild_id == guild_id)
             if start_at is not None:
                 candidate_query = candidate_query.where(Activity.starts_at >= start_at)
             if end_at is not None:
                 candidate_query = candidate_query.where(Activity.starts_at < end_at)
-            rows = list(
-                await session.scalars(
-                    candidate_query.order_by(Activity.starts_at, Activity.id)
-                )
+            activity_ids = set(await session.scalars(candidate_query))
+            settlement_query = select(SilverSettlement.id).where(
+                SilverSettlement.guild_id == guild_id
             )
-            activity_ids = [row.id for row in rows]
-            protected_ids: set[int] = set()
-            for offset in range(0, len(activity_ids), 400):
-                chunk_ids = activity_ids[offset : offset + 400]
-                protected_ids.update(
-                    await session.scalars(
-                        select(SilverSettlementActivity.activity_id)
-                        .join(
-                            SilverSettlement,
-                            SilverSettlementActivity.settlement_id == SilverSettlement.id,
+            if start_at is not None and end_at is not None:
+                settlement_query = settlement_query.where(
+                    SilverSettlement.start_at < end_at,
+                    SilverSettlement.end_at > start_at,
+                )
+            elif start_at is not None:
+                settlement_query = settlement_query.where(
+                    SilverSettlement.end_at > start_at
+                )
+            elif end_at is not None:
+                settlement_query = settlement_query.where(
+                    SilverSettlement.start_at < end_at
+                )
+            settlement_ids: set[int] = set(
+                await session.scalars(settlement_query)
+            )
+
+            # Keep each IN clause below SQLite's conservative parameter limit.
+            # Expand through linked accounts so a date-range purge never leaves
+            # half of a settlement behind or silently unassigns its other activities.
+            while True:
+                previous_activity_count = len(activity_ids)
+                previous_settlement_count = len(settlement_ids)
+                ordered_activity_ids = sorted(activity_ids)
+                for offset in range(0, len(ordered_activity_ids), 400):
+                    chunk_ids = ordered_activity_ids[offset : offset + 400]
+                    settlement_ids.update(
+                        await session.scalars(
+                            select(SilverSettlementActivity.settlement_id).where(
+                                SilverSettlementActivity.activity_id.in_(chunk_ids)
+                            )
                         )
+                    )
+                ordered_settlement_ids = sorted(settlement_ids)
+                for offset in range(0, len(ordered_settlement_ids), 400):
+                    chunk_ids = ordered_settlement_ids[offset : offset + 400]
+                    activity_ids.update(
+                        await session.scalars(
+                            select(SilverSettlementActivity.activity_id).where(
+                                SilverSettlementActivity.settlement_id.in_(chunk_ids)
+                            )
+                        )
+                    )
+                if (
+                    len(activity_ids) == previous_activity_count
+                    and len(settlement_ids) == previous_settlement_count
+                ):
+                    break
+
+            activities: list[Activity] = []
+            ordered_activity_ids = sorted(activity_ids)
+            for offset in range(0, len(ordered_activity_ids), 400):
+                chunk_ids = ordered_activity_ids[offset : offset + 400]
+                activities.extend(
+                    await session.scalars(
+                        select(Activity)
                         .where(
+                            Activity.guild_id == guild_id,
+                            Activity.id.in_(chunk_ids),
+                        )
+                        .order_by(Activity.starts_at, Activity.id)
+                    )
+                )
+            creator_ids: dict[int, int] = {}
+            for offset in range(0, len(ordered_activity_ids), 400):
+                chunk_ids = ordered_activity_ids[offset : offset + 400]
+                rows = await session.execute(
+                    select(Activity.id, GuildMember.discord_user_id)
+                    .join(GuildMember, GuildMember.id == Activity.creator_member_id)
+                    .where(Activity.id.in_(chunk_ids))
+                )
+                creator_ids.update(rows.all())
+
+            settlements: list[SilverSettlement] = []
+            ordered_settlement_ids = sorted(settlement_ids)
+            for offset in range(0, len(ordered_settlement_ids), 400):
+                chunk_ids = ordered_settlement_ids[offset : offset + 400]
+                settlements.extend(
+                    await session.scalars(
+                        select(SilverSettlement).where(
                             SilverSettlement.guild_id == guild_id,
-                            SilverSettlementActivity.activity_id.in_(chunk_ids),
-                            SilverSettlement.status.in_(("open", "closed")),
+                            SilverSettlement.id.in_(chunk_ids),
                         )
                     )
                 )
-            eligible = [row for row in rows if row.id not in protected_ids]
-            protected_activities: list[ProtectedPurgeActivity] = []
-            if protected_ids:
-                protected_rows = await session.execute(
+            open_settlement_count = sum(
+                1 for settlement in settlements if settlement.status == "open"
+            )
+            unpaid_payout_count = 0
+            for offset in range(0, len(ordered_settlement_ids), 400):
+                chunk_ids = ordered_settlement_ids[offset : offset + 400]
+                unpaid_payout_count += await session.scalar(
+                    select(func.count(SilverSettlementPayout.id)).where(
+                        SilverSettlementPayout.settlement_id.in_(chunk_ids),
+                        SilverSettlementPayout.status == "unpaid",
+                    )
+                ) or 0
+
+            status_counts: dict[str, int] = {}
+            for activity in activities:
+                status_counts[activity.status] = (
+                    status_counts.get(activity.status, 0) + 1
+                )
+            return {
+                "activities": [
+                    {
+                        "id": activity.id,
+                        "title": activity.title,
+                        "starts_at": activity.starts_at,
+                        "status": activity.status,
+                        "creator_user_id": creator_ids.get(activity.id),
+                        "discord_channel_id": activity.discord_channel_id,
+                        "discord_message_id": activity.discord_message_id,
+                    }
+                    for activity in activities
+                ],
+                "settlement_ids": ordered_settlement_ids,
+                "settlement_count": len(settlements),
+                "open_settlement_count": open_settlement_count,
+                "unpaid_payout_count": unpaid_payout_count,
+                "status_counts": status_counts,
+            }
+
+    async def purge_inactive_activities(
+        self,
+        *,
+        guild_id: int,
+        guild_name: str,
+        actor_user_id: int,
+        activity_ids: list[int],
+        expected_settlement_ids: list[int] | None = None,
+    ) -> list[dict[str, int | None]]:
+        ids = sorted(set(activity_ids))
+        if not ids and not expected_settlement_ids:
+            return []
+        deleted_posts: list[dict[str, int | None]] = []
+        async with self.sessions() as session, session.begin():
+            actor = await self._ensure_member(
+                session, guild_id, guild_name, actor_user_id
+            )
+            activities: list[Activity] = []
+            for offset in range(0, len(ids), 400):
+                chunk_ids = ids[offset : offset + 400]
+                activities.extend(
+                    await session.scalars(
+                        select(Activity)
+                        .where(
+                            Activity.guild_id == guild_id,
+                            Activity.id.in_(chunk_ids),
+                        )
+                        .with_for_update()
+                    )
+                )
+            if len(activities) != len(ids):
+                raise ValueError(
+                    "El historial cambió desde la vista previa. "
+                    "Genera una nueva vista previa."
+                )
+            valid_states = {"open", "closed", "completed", "cancelled", "archived"}
+            if any(activity.status not in valid_states for activity in activities):
+                raise ValueError(
+                    "Hay una actividad con un estado no reconocido; no se eliminó nada."
+                )
+
+            settlement_ids: set[int] = set()
+            for offset in range(0, len(ids), 400):
+                chunk_ids = ids[offset : offset + 400]
+                settlement_ids.update(
+                    await session.scalars(
+                        select(SilverSettlementActivity.settlement_id).where(
+                            SilverSettlementActivity.activity_id.in_(chunk_ids)
+                        )
+                    )
+                )
+            actual_settlement_ids = sorted(settlement_ids)
+            if expected_settlement_ids is not None:
+                expected_ids = set(expected_settlement_ids)
+                if not set(actual_settlement_ids).issubset(expected_ids):
+                    raise ValueError(
+                        "Las cuentas de pago cambiaron desde la vista previa. "
+                        "Genera una nueva vista previa."
+                    )
+                settlement_ids = expected_ids
+            ordered_settlement_ids = sorted(settlement_ids)
+            existing_settlement_ids: set[int] = set()
+            for offset in range(0, len(ordered_settlement_ids), 400):
+                chunk_ids = ordered_settlement_ids[offset : offset + 400]
+                existing_settlement_ids.update(
+                    await session.scalars(
+                        select(SilverSettlement.id).where(
+                            SilverSettlement.guild_id == guild_id,
+                            SilverSettlement.id.in_(chunk_ids),
+                        )
+                    )
+                )
+            if existing_settlement_ids != settlement_ids:
+                raise ValueError(
+                    "Las cuentas de pago cambiaron desde la vista previa. "
+                    "Genera una nueva vista previa."
+                )
+            linked_activity_ids: set[int] = set()
+            for offset in range(0, len(ordered_settlement_ids), 400):
+                chunk_ids = ordered_settlement_ids[offset : offset + 400]
+                linked_activity_ids.update(
+                    await session.scalars(
+                        select(SilverSettlementActivity.activity_id).where(
+                            SilverSettlementActivity.settlement_id.in_(chunk_ids)
+                        )
+                    )
+                )
+            if not linked_activity_ids.issubset(set(ids)):
+                raise ValueError(
+                    "Una cuenta incluye actividades que no estaban en la vista previa. "
+                    "Genera una nueva vista previa."
+                )
+
+            settlements: list[SilverSettlement] = []
+            for offset in range(0, len(ordered_settlement_ids), 400):
+                chunk_ids = ordered_settlement_ids[offset : offset + 400]
+                settlements.extend(
+                    await session.scalars(
+                        select(SilverSettlement).where(
+                            SilverSettlement.guild_id == guild_id,
+                            SilverSettlement.id.in_(chunk_ids),
+                        )
+                    )
+                )
+            payout_audit: dict[int, tuple[int, int]] = {}
+            for offset in range(0, len(ordered_settlement_ids), 400):
+                chunk_ids = ordered_settlement_ids[offset : offset + 400]
+                rows = await session.execute(
                     select(
-                        Activity.id,
-                        Activity.title,
-                        SilverSettlement.id,
-                        SilverSettlement.status,
+                        SilverSettlementPayout.settlement_id,
                         func.count(SilverSettlementPayout.id),
                         func.coalesce(
                             func.sum(
@@ -297,158 +497,65 @@ class ActivityOperations(ServiceBase):
                             0,
                         ),
                     )
-                    .join(
-                        SilverSettlementActivity,
-                        SilverSettlementActivity.activity_id == Activity.id,
-                    )
-                    .join(
-                        SilverSettlement,
-                        SilverSettlement.id
-                        == SilverSettlementActivity.settlement_id,
-                    )
-                    .outerjoin(
-                        SilverSettlementPayout,
-                        SilverSettlementPayout.settlement_id == SilverSettlement.id,
-                    )
-                    .where(
-                        Activity.guild_id == guild_id,
-                        Activity.id.in_(protected_ids),
-                        SilverSettlement.status.in_(("open", "closed")),
-                    )
-                    .group_by(
-                        Activity.id,
-                        Activity.title,
-                        SilverSettlement.id,
-                        SilverSettlement.status,
-                    )
-                    .order_by(Activity.id, SilverSettlement.id)
+                    .where(SilverSettlementPayout.settlement_id.in_(chunk_ids))
+                    .group_by(SilverSettlementPayout.settlement_id)
                 )
-                for (
-                    activity_id,
-                    title,
-                    settlement_id,
-                    settlement_status,
-                    payout_count,
-                    unpaid_count,
-                ) in protected_rows:
-                    protected_activities.append(
-                        {
-                            "id": activity_id,
-                            "title": title,
-                            "settlement_id": settlement_id,
-                            "settlement_status": settlement_status,
-                            "unpaid_count": unpaid_count,
-                            "payout_count": payout_count,
-                        }
-                    )
-            status_counts: dict[str, int] = {}
-            for row in eligible:
-                status_counts[row.status] = status_counts.get(row.status, 0) + 1
-            return {
-                "activities": [
+                payout_audit.update(
                     {
-                        "id": row.id,
-                        "title": row.title,
-                        "starts_at": row.starts_at,
-                        "status": row.status,
-                        "discord_channel_id": row.discord_channel_id,
-                        "discord_message_id": row.discord_message_id,
+                        settlement_id: (payout_count, unpaid_count)
+                        for settlement_id, payout_count, unpaid_count in rows
                     }
-                    for row in eligible
-                ],
-                "protected_count": len(protected_ids),
-                "protected_activities": protected_activities,
-                "status_counts": status_counts,
-            }
+                )
+            for settlement in settlements:
+                payout_count, unpaid_count = payout_audit.get(settlement.id, (0, 0))
+                await self._audit(
+                    session,
+                    guild_id=guild_id,
+                    actor_id=actor.id,
+                    action="settlement.purged",
+                    entity_type="silver_settlement",
+                    entity_id=settlement.id,
+                    before=_snapshot(
+                        status=settlement.status,
+                        start_at=settlement.start_at,
+                        end_at=settlement.end_at,
+                        gross_silver=settlement.gross_silver,
+                        guild_silver=settlement.guild_silver,
+                        distributed_silver=settlement.distributed_silver,
+                        payout_count=payout_count,
+                        unpaid_payout_count=unpaid_count,
+                    ),
+                    after=None,
+                    reason="Eliminación permanente de actividades y cuentas de pago asociadas.",
+                )
 
-    async def purge_inactive_activities(
-        self,
-        *,
-        guild_id: int,
-        guild_name: str,
-        actor_user_id: int,
-        activity_ids: list[int],
-    ) -> list[dict[str, int | None]]:
-        ids = list(dict.fromkeys(activity_ids))
-        if not ids:
-            return []
-        deleted_posts: list[dict[str, int | None]] = []
-        async with self.sessions() as session, session.begin():
-            actor = await self._ensure_member(
-                session, guild_id, guild_name, actor_user_id
-            )
-            # Keep each SQL IN clause below SQLite's conservative parameter limit.
+            for offset in range(0, len(ordered_settlement_ids), 400):
+                chunk_ids = ordered_settlement_ids[offset : offset + 400]
+                await session.execute(
+                    delete(SilverSettlementPayout).where(
+                        SilverSettlementPayout.settlement_id.in_(chunk_ids)
+                    )
+                )
+                await session.execute(
+                    delete(SilverSettlementActivity).where(
+                        SilverSettlementActivity.settlement_id.in_(chunk_ids)
+                    )
+                )
+                await session.execute(
+                    delete(SilverSettlement).where(
+                        SilverSettlement.guild_id == guild_id,
+                        SilverSettlement.id.in_(chunk_ids),
+                    )
+                )
+
             for offset in range(0, len(ids), 400):
                 chunk_ids = ids[offset : offset + 400]
-                activities = list(
-                    await session.scalars(
-                        select(Activity)
-                        .where(
-                            Activity.guild_id == guild_id,
-                            Activity.id.in_(chunk_ids),
-                        )
-                        .with_for_update()
-                    )
-                )
-                if len(activities) != len(chunk_ids):
-                    raise ValueError(
-                        "El historial cambió desde la vista previa. "
-                        "Genera una nueva vista previa."
-                    )
-                valid_states = {"open", "closed", "completed", "cancelled", "archived"}
-                if any(activity.status not in valid_states for activity in activities):
-                    raise ValueError(
-                        "Hay una actividad con un estado no reconocido; no se eliminó nada."
-                    )
-                protected_ids = set(
-                    await session.scalars(
-                        select(SilverSettlementActivity.activity_id)
-                        .join(
-                            SilverSettlement,
-                            SilverSettlementActivity.settlement_id == SilverSettlement.id,
-                        )
-                        .where(
-                            SilverSettlement.guild_id == guild_id,
-                            SilverSettlementActivity.activity_id.in_(chunk_ids),
-                            SilverSettlement.status.in_(("open", "closed")),
-                        )
-                    )
-                )
-                if protected_ids:
-                    raise ValueError(
-                        "No se eliminó nada: una o más actividades están vinculadas "
-                        "a una cuenta de pago abierta o liquidada."
-                    )
-                cancelled_settlement_ids = list(
-                    await session.scalars(
-                        select(SilverSettlementActivity.settlement_id)
-                        .join(
-                            SilverSettlement,
-                            SilverSettlementActivity.settlement_id == SilverSettlement.id,
-                        )
-                        .where(
-                            SilverSettlement.guild_id == guild_id,
-                            SilverSettlementActivity.activity_id.in_(chunk_ids),
-                            SilverSettlement.status == "cancelled",
-                        )
-                        .distinct()
-                    )
-                )
                 loot_ids = select(ActivityLoot.id).where(
                     ActivityLoot.activity_id.in_(chunk_ids)
                 )
                 enrollment_ids = select(Enrollment.id).where(
                     Enrollment.activity_id.in_(chunk_ids)
                 )
-                if cancelled_settlement_ids:
-                    await session.execute(
-                        delete(SilverSettlementActivity).where(
-                            SilverSettlementActivity.activity_id.in_(chunk_ids),
-                            SilverSettlementActivity.settlement_id.in_(
-                                cancelled_settlement_ids
-                            ),
-                        )
-                    )
                 await session.execute(
                     delete(ItemMovement).where(
                         ItemMovement.activity_loot_id.in_(loot_ids)
@@ -480,30 +587,31 @@ class ActivityOperations(ServiceBase):
                         ActivityCashFlow.activity_id.in_(chunk_ids)
                     )
                 )
-                for activity in activities:
-                    await self._audit(
-                        session,
-                        guild_id=guild_id,
-                        actor_id=actor.id,
-                        action="activity.purged",
-                        entity_type="activity",
-                        entity_id=activity.id,
-                        before=_snapshot(
-                            title=activity.title,
-                            starts_at=activity.starts_at,
-                            status=activity.status,
-                        ),
-                        after=None,
-                        reason="Eliminación permanente desde limpieza de historial.",
-                    )
-                deleted_posts.extend(
+            for activity in activities:
+                await self._audit(
+                    session,
+                    guild_id=guild_id,
+                    actor_id=actor.id,
+                    action="activity.purged",
+                    entity_type="activity",
+                    entity_id=activity.id,
+                    before=_snapshot(
+                        title=activity.title,
+                        starts_at=activity.starts_at,
+                        status=activity.status,
+                    ),
+                    after=None,
+                    reason="Eliminación permanente desde limpieza de historial.",
+                )
+                deleted_posts.append(
                     {
                         "id": activity.id,
                         "discord_channel_id": activity.discord_channel_id,
                         "discord_message_id": activity.discord_message_id,
                     }
-                    for activity in activities
                 )
+            for offset in range(0, len(ids), 400):
+                chunk_ids = ids[offset : offset + 400]
                 await session.execute(
                     delete(Activity).where(
                         Activity.guild_id == guild_id,

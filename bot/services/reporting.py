@@ -158,7 +158,9 @@ class ReportingOperations(ServiceBase):
     ) -> list[Activity]:
         statement = select(Activity).where(Activity.guild_id == guild_id)
         if status is None:
-            statement = statement.where(Activity.status.in_(("open", "closed")))
+            statement = statement.where(
+                Activity.status.in_(("open", "closed", "completed"))
+            )
         else:
             statement = statement.where(Activity.status == status)
         if start_after is not None:
