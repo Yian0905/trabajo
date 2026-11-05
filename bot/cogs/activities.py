@@ -1940,9 +1940,14 @@ class ActivityCog(commands.Cog):
             if ready_for_settlement
             else None
         )
-        await interaction.followup.send(
-            embed=summary_embed, view=report_view, ephemeral=True
-        )
+        if report_view is None:
+            await interaction.followup.send(
+                embed=summary_embed, ephemeral=True
+            )
+        else:
+            await interaction.followup.send(
+                embed=summary_embed, view=report_view, ephemeral=True
+            )
 
         lines: list[str] = []
         for item in activity_reports:
