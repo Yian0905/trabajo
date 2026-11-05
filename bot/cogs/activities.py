@@ -340,85 +340,300 @@ class ActivitySilverModal(discord.ui.Modal, title="Registrar Silver"):
         )
 
 
-class ActivityArchiveReasonModal(
-    discord.ui.Modal, title="Archivar actividad sin realizarse"
-):
-    reason = discord.ui.TextInput(
-        label="Motivo para archivar",
-        placeholder="Indica por qué no se realizó la actividad",
-        min_length=3,
-        max_length=500,
-        required=True,
-    )
-
-    def __init__(self, cog: "ActivityCog", activity_id: int) -> None:
-        super().__init__(timeout=180)
-        self.cog = cog
-        self.activity_id = activity_id
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        await self.cog._apply_activity_state(
-            interaction,
-            self.activity_id,
-            "archived",
-            str(self.reason.value),
-        )
-
-
-class ActivityManagementView(discord.ui.View):
-    def __init__(self, cog: "ActivityCog", activity: Activity) -> None:
-        super().__init__(timeout=180)
-        self.cog = cog
-        self.activity_id = activity.id
-        if activity.status == "open":
-            self._add_state_button(
-                "Cerrar inscripciones", "closed", discord.ButtonStyle.primary
-            )
-            self._add_archive_without_completion_button()
-        elif activity.status == "closed":
-            self._add_state_button(
-                "Finalizar actividad", "completed", discord.ButtonStyle.success
-            )
-            self._add_archive_without_completion_button()
-        elif activity.status == "completed":
-            self._add_state_button(
-                "Archivar actividad", "archived", discord.ButtonStyle.secondary
-            )
-
-    def _add_state_button(
-        self, label: str, new_state: str, style: discord.ButtonStyle
+class PaymentsPanelView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "ActivityCog",
+        settlements: list[object],
+        owner_user_id: int,
+        has_unpaid_payouts: bool,
     ) -> None:
-        button = discord.ui.Button(label=label, style=style)
+        super().__init__(timeout=600)
+        self.cog = cog
+        self.owner_user_id = owner_user_id
+        self.has_unpaid_payouts = has_unpaid_payouts
+        self.settlements = {str(item.id): item for item in settlements}
+        self.settlement_id = settlements[0].id
+        self.tab = "summary"
+        self.page = 0
+        self.selected_user_ids: list[int] = []
+        self.member_select = discord.ui.UserSelect(
+            placeholder="Selecciona miembros a quienes ya pagaste",
+            min_values=1,
+            max_values=25,
+            disabled=settlements[0].status != "open",
+            row=1,
+        )
+        self.member_select.callback = self._remember_members
+        self.add_item(self.member_select)
 
-        async def callback(interaction: discord.Interaction) -> None:
-            await self.cog._apply_activity_state(
-                interaction, self.activity_id, new_state
+        options = []
+        for item in settlements[:25]:
+            state = {
+                "open": "Pendiente",
+                "closed": "Pagada",
+                "cancelled": "Cancelada",
+            }.get(item.status, item.status)
+            options.append(
+                discord.SelectOption(
+                    label=f"Cuenta #{item.id} · {state}"[:100],
+                    description=(
+                        f"{item.start_at:%Y-%m-%d} · "
+                        f"{item.gross_silver:,} Silver"
+                    )[:100],
+                    value=str(item.id),
+                    default=item.id == self.settlement_id,
+                )
             )
+        account_select = discord.ui.Select(
+            placeholder="Elige una cuenta de pago",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+        account_select.callback = self._select_account
+        self.account_select = account_select
+        self.add_item(account_select)
 
-        button.callback = callback
-        self.add_item(button)
+        for label, tab in (
+            ("Resumen", "summary"),
+            ("Actividades", "activities"),
+            ("Miembros", "payouts"),
+        ):
+            button = discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.primary if tab == "summary" else discord.ButtonStyle.secondary,
+                row=2,
+            )
+            button.callback = self._tab_callback(tab)
+            self.add_item(button)
 
-    def _add_archive_without_completion_button(self) -> None:
-        button = discord.ui.Button(
-            label="Archivar sin realizar", style=discord.ButtonStyle.danger
+        previous = discord.ui.Button(
+            label="Anterior", style=discord.ButtonStyle.secondary, row=3
+        )
+        previous.callback = self._page_callback(-1)
+        self.add_item(previous)
+        next_page = discord.ui.Button(
+            label="Siguiente", style=discord.ButtonStyle.secondary, row=3
+        )
+        next_page.callback = self._page_callback(1)
+        self.add_item(next_page)
+
+        mark_paid = discord.ui.Button(
+            label="Registrar pagos seleccionados",
+            style=discord.ButtonStyle.success,
+            row=4,
+        )
+        mark_paid.disabled = (
+            settlements[0].status != "open" or not has_unpaid_payouts
+        )
+        mark_paid.callback = self._mark_selected_paid
+        self.add_item(mark_paid)
+
+    async def _remember_members(self, interaction: discord.Interaction) -> None:
+        if not await self._owns_panel(interaction):
+            return
+        self.selected_user_ids = [member.id for member in self.member_select.values]
+        await interaction.response.defer()
+
+    async def _owns_panel(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien abrió este panel puede usarlo.", ephemeral=True
+            )
+            return False
+        if interaction.guild is None or not await self.cog._authorized(
+            interaction, "activity.economy"
+        ):
+            await interaction.response.send_message(
+                "Ya no tienes permiso para consultar estas cuentas de pago.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def _select_account(self, interaction: discord.Interaction) -> None:
+        if not await self._owns_panel(interaction):
+            return
+        self.settlement_id = int(interaction.data["values"][0])
+        self.selected_user_ids = []
+        for option in self.account_select.options:
+            option.default = option.value == str(self.settlement_id)
+        self.tab = "summary"
+        self.page = 0
+        await self._refresh(interaction)
+
+    def _tab_callback(self, tab: str):
+        async def callback(interaction: discord.Interaction) -> None:
+            if not await self._owns_panel(interaction):
+                return
+            self.tab = tab
+            self.page = 0
+            await self._refresh(interaction)
+        return callback
+
+    def _page_callback(self, delta: int):
+        async def callback(interaction: discord.Interaction) -> None:
+            if not await self._owns_panel(interaction):
+                return
+            self.page = max(0, self.page + delta)
+            await self._refresh(interaction)
+        return callback
+
+    async def _refresh(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Usa este panel dentro del servidor.", ephemeral=True
+            )
+            return
+        details = await self.cog.service.get_settlement_details(
+            interaction.guild.id, self.settlement_id
+        )
+        if details is None:
+            await interaction.response.send_message(
+                "La cuenta ya no existe.", ephemeral=True
+            )
+            return
+        if self.tab == "activities":
+            item_count = len(details["activities"])
+            page_size = 6
+        elif self.tab == "payouts":
+            item_count = len(details["payouts"])
+            page_size = 12
+        else:
+            item_count = 1
+            page_size = 1
+        total_pages = max(1, (item_count + page_size - 1) // page_size)
+        self.page = min(self.page, total_pages - 1)
+        embed, total_pages = await self.cog._payments_panel_embed(
+            interaction.guild, details, self.tab, self.page
+        )
+        self.member_select.disabled = details["settlement"].status != "open"
+        self.children[-3].disabled = self.page <= 0
+        self.children[-2].disabled = self.page >= total_pages - 1
+        self.children[-1].disabled = (
+            details["settlement"].status != "open"
+            or not any(item["status"] == "unpaid" for item in details["payouts"])
+        )
+        await interaction.edit_original_response(
+            content=None, embed=embed, view=self
         )
 
-        async def callback(interaction: discord.Interaction) -> None:
-            await interaction.response.send_modal(
-                ActivityArchiveReasonModal(self.cog, self.activity_id)
+    async def _mark_selected_paid(self, interaction: discord.Interaction) -> None:
+        if not await self._owns_panel(interaction):
+            return
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Usa este panel dentro del servidor.", ephemeral=True
             )
-
-        button.callback = callback
-        self.add_item(button)
+            return
+        if not self.selected_user_ids:
+            await interaction.response.send_message(
+                "Selecciona primero a quienes ya recibieron el pago.",
+                ephemeral=True,
+            )
+            return
+        details = await self.cog.service.get_settlement_details(
+            interaction.guild.id, self.settlement_id
+        )
+        if details is None or details["settlement"].status != "open":
+            await interaction.response.send_message(
+                "La cuenta ya no está abierta o no existe.", ephemeral=True
+            )
+            return
+        unpaid_ids = {
+            item["discord_user_id"]
+            for item in details["payouts"]
+            if item["status"] == "unpaid"
+        }
+        selected_ids = set(self.selected_user_ids)
+        if selected_ids == unpaid_ids:
+            await interaction.response.send_message(
+                f"Esta selección completa todos los pagos pendientes de la cuenta "
+                f"**#{self.settlement_id}**. Al confirmar, la cuenta se cerrará y "
+                "sus actividades se archivarán. ¿Continuar?",
+                view=FinalPayoutConfirmationView(
+                    self.cog,
+                    self.settlement_id,
+                    sorted(selected_ids),
+                    interaction.user.id,
+                ),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            result = await self.cog.service.set_settlement_payouts_paid_bulk(
+                guild_id=interaction.guild.id,
+                guild_name=interaction.guild.name,
+                actor_user_id=interaction.user.id,
+                settlement_id=self.settlement_id,
+                target_user_ids=self.selected_user_ids,
+            )
+        except ValueError as error:
+            await interaction.edit_original_response(
+                content=str(error), embed=None, view=self
+            )
+            return
+        if result and result["closed"]:
+            for activity_id in result["archived_activity_ids"]:
+                try:
+                    await self.cog._refresh_activity_post(
+                        interaction.guild.id, activity_id
+                    )
+                except discord.HTTPException:
+                    logger.exception(
+                        "No se pudo actualizar el anuncio de la actividad #%s",
+                        activity_id,
+                    )
+            await interaction.edit_original_response(
+                content=(
+                    f"Se completaron los pagos de la cuenta **#{self.settlement_id}**. "
+                    "La cuenta se cerró y sus actividades se archivaron."
+                ),
+                embed=None,
+                view=None,
+            )
+            return
+        details = await self.cog.service.get_settlement_details(
+            interaction.guild.id, self.settlement_id
+        )
+        if details is None:
+            await interaction.edit_original_response(
+                content="No encontré la cuenta después de registrar los pagos.",
+                embed=None,
+                view=None,
+            )
+            return
+        self.tab = "payouts"
+        self.selected_user_ids = []
+        embed, total_pages = await self.cog._payments_panel_embed(
+            interaction.guild, details, self.tab, self.page
+        )
+        self.children[-3].disabled = self.page <= 0
+        self.children[-2].disabled = self.page >= total_pages - 1
+        self.children[-1].disabled = not any(
+            item["status"] == "unpaid" for item in details["payouts"]
+        )
+        self.member_select.disabled = details["settlement"].status != "open"
+        await interaction.edit_original_response(
+            content=None, embed=embed, view=self
+        )
 
 
 class ActivityHistoryPurgeConfirmationView(discord.ui.View):
     def __init__(
-        self, cog: "ActivityCog", activity_ids: list[int], owner_user_id: int
+        self,
+        cog: "ActivityCog",
+        activity_ids: list[int],
+        settlement_ids: list[int],
+        owner_user_id: int,
     ) -> None:
         super().__init__(timeout=180)
         self.cog = cog
         self.activity_ids = activity_ids
+        self.settlement_ids = settlement_ids
         self.owner_user_id = owner_user_id
 
     @discord.ui.button(
@@ -446,6 +661,7 @@ class ActivityHistoryPurgeConfirmationView(discord.ui.View):
                 guild_name=interaction.guild.name,
                 actor_user_id=interaction.user.id,
                 activity_ids=self.activity_ids,
+                expected_settlement_ids=self.settlement_ids,
             )
         except ValueError as error:
             await interaction.edit_original_response(
@@ -476,8 +692,9 @@ class ActivityHistoryPurgeConfirmationView(discord.ui.View):
                     item["id"],
                 )
         result_message = (
-            f"Eliminé permanentemente {len(deleted_posts)} actividades y sus registros "
-            "relacionados. Los informes calculados ya no las incluirán."
+            f"Eliminé permanentemente {len(deleted_posts)} actividades, "
+            f"{len(self.settlement_ids)} cuentas de pago y sus saldos/pagos. "
+            "La auditoría conserva el registro de la limpieza."
         )
         if failed_posts:
             result_message += (
@@ -1514,7 +1731,7 @@ class ActivityCog(commands.Cog):
         estado=[
             app_commands.Choice(name="Abiertas", value="open"),
             app_commands.Choice(name="Cerradas", value="closed"),
-            app_commands.Choice(name="Finalizadas", value="completed"),
+            app_commands.Choice(name="Finalizadas · falta liquidar", value="completed"),
             app_commands.Choice(name="Archivadas sin realizarse", value="cancelled"),
             app_commands.Choice(name="Archivadas", value="archived"),
         ],
@@ -1525,7 +1742,7 @@ class ActivityCog(commands.Cog):
         categoria="Filtra por tipo de actividad.",
         organizador="Filtra por quien creó la actividad.",
         participante="Filtra por un miembro inscrito.",
-        estado="Por defecto solo muestra abiertas y cerradas; elige un estado para consultar el historial.",
+        estado="Por defecto muestra abiertas, cerradas y finalizadas pendientes de liquidación.",
     )
     async def list_activities(
         self,
@@ -1563,11 +1780,30 @@ class ActivityCog(commands.Cog):
                 ephemeral=True,
             )
             return
-        lines = [
-            f"**#{item.id} {item.title}** · {item.category.replace('_', ' ').title()} · "
-            f"{_activity_status_label(item.status)} · {_format_utc(item.starts_at)}"
-            for item in activities
-        ]
+        creator_user_ids: dict[int, int] = {}
+        activity_ids = [item.id for item in activities]
+        async with self.bot.database.sessions() as session:
+            creator_rows = await session.execute(
+                select(Activity.id, GuildMember.discord_user_id)
+                .join(GuildMember, GuildMember.id == Activity.creator_member_id)
+                .where(Activity.id.in_(activity_ids))
+            )
+            creator_user_ids.update(creator_rows.all())
+        lines = []
+        for item in activities:
+            creator_user_id = creator_user_ids.get(item.id)
+            creator = f"<@{creator_user_id}>" if creator_user_id else "No disponible"
+            status_label = (
+                "Finalizada · falta liquidar"
+                if item.status == "completed"
+                else _activity_status_label(item.status)
+            )
+            lines.append(
+                f"**#{item.id} {item.title}** · "
+                f"{item.category.replace('_', ' ').title()} · "
+                f"{status_label} · {_format_utc(item.starts_at)} · "
+                f"Creador: {creator}"
+            )
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
     @app_commands.command(
@@ -1924,68 +2160,43 @@ class ActivityCog(commands.Cog):
             )
         await interaction.followup.send(message, ephemeral=True)
 
-    @app_commands.command(
-        name="pagos",
-        description="Consulta las cuentas de pago recientes y sus estados.",
-    )
-    @app_commands.guild_only()
-    async def list_silver_payments(self, interaction: discord.Interaction) -> None:
-        if not await self._deny_unless_authorized(interaction, "activity.economy"):
-            return
-        guild = _guild(interaction)
-        settlements = await self.service.list_recent_settlements(guild.id)
-        if not settlements:
-            await interaction.response.send_message(
-                "Todavía no hay cuentas de pago.", ephemeral=True
-            )
-            return
-        await interaction.response.defer(ephemeral=True)
-        for settlement in settlements:
-            details = await self.service.get_settlement_details(
-                guild.id, settlement.id
-            )
-            if details is None:
-                continue
-            payouts = details["payouts"]
-            user_ids = {item["discord_user_id"] for item in payouts}
-            for activity in details["activities"]:
-                user_ids.update(activity["attendee_ids"])
-                if activity["creator_user_id"] is not None:
-                    user_ids.add(activity["creator_user_id"])
-            names = await self._display_member_names(
-                guild, user_ids
-            )
-            paid_count = details["paid_count"]
-            total_count = details["total_count"]
-            status_label = {
-                "open": "Abierta",
-                "closed": "Pagada y archivada",
-                "cancelled": "Cancelada",
-            }.get(settlement.status, settlement.status)
-            status_color = {
-                "open": discord.Color.gold(),
-                "closed": discord.Color.green(),
-                "cancelled": discord.Color.dark_grey(),
-            }.get(settlement.status, discord.Color.blurple())
-            payout_lines = [
-                f"{'✅' if item['status'] == 'paid' else '🕓'} "
-                f"**{names[item['discord_user_id']]}** — {item['amount']:,} Silver · "
-                f"{'Pagado' if item['status'] == 'paid' else 'No pagado'}"
-                for item in payouts
-            ] or ["No hay pagos asignados."]
-            description = (
+    async def _payments_panel_embed(
+        self,
+        guild: discord.Guild,
+        details: dict[str, object],
+        tab: str,
+        page: int,
+    ) -> tuple[discord.Embed, int]:
+        settlement = details["settlement"]
+        activities = details["activities"]
+        payouts = details["payouts"]
+        paid_count = details["paid_count"]
+        total_count = details["total_count"]
+        status_label = {
+            "open": "Pendiente de pago",
+            "closed": "Pagada y archivada",
+            "cancelled": "Cancelada",
+        }.get(settlement.status, settlement.status)
+        color = {
+            "open": discord.Color.gold(),
+            "closed": discord.Color.green(),
+            "cancelled": discord.Color.dark_grey(),
+        }.get(settlement.status, discord.Color.blurple())
+        embed = discord.Embed(
+            title=f"💰 Cuenta #{settlement.id} · {status_label}",
+            description=(
                 f"**Periodo UTC** · {settlement.start_at:%Y-%m-%d} — "
                 f"{(settlement.end_at - timedelta(minutes=1)):%Y-%m-%d}\n"
-                f"**Actividades incluidas** · {len(details['activities'])}\n"
-                f"**{paid_count}/{total_count} pagos completados**"
-            )
-            embed = discord.Embed(
-                title=f"💰 Cuenta #{settlement.id} · {status_label}",
-                description=description,
-                color=status_color,
-            )
+                f"**Actividades** · {len(activities)} · "
+                f"**Pagos** · {paid_count}/{total_count}"
+            ),
+            color=color,
+        )
+        if tab == "summary":
             embed.add_field(
-                name="Silver total", value=f"{settlement.gross_silver:,}", inline=True
+                name="Silver total",
+                value=f"{settlement.gross_silver:,}",
+                inline=True,
             )
             embed.add_field(
                 name=f"Gremio · {settlement.guild_percent}%",
@@ -1993,90 +2204,114 @@ class ActivityCog(commands.Cog):
                 inline=True,
             )
             embed.add_field(
-                name="Miembros", value=f"{settlement.distributed_silver:,}", inline=True
+                name="Para miembros",
+                value=f"{settlement.distributed_silver:,}",
+                inline=True,
             )
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            activity_lines: list[str] = []
-            for item in details["activities"]:
-                creator_user_id = item["creator_user_id"]
-                creator_name = (
-                    names.get(creator_user_id, f"<@{creator_user_id}>")
-                    if creator_user_id is not None
+            unpaid = sum(
+                item["amount"] for item in payouts if item["status"] == "unpaid"
+            )
+            embed.add_field(
+                name="Pendiente de pagar",
+                value=f"{unpaid:,} Silver",
+                inline=False,
+            )
+            embed.add_field(
+                name="Cómo ver el detalle",
+                value="Usa **Actividades** o **Miembros** abajo para revisar esta misma cuenta.",
+                inline=False,
+            )
+            return embed, 1
+
+        if tab == "activities":
+            page_size = 6
+            total_pages = max(1, (len(activities) + page_size - 1) // page_size)
+            first = page * page_size
+            for item in activities[first : first + page_size]:
+                creator = (
+                    f"<@{item['creator_user_id']}>"
+                    if item["creator_user_id"] is not None
                     else "No disponible"
                 )
-                activity_lines.append(
-                    f"**#{item['id']} {item['title']}** · "
-                    f"{item['starts_at']:%Y-%m-%d} UTC · "
-                    f"Creador: {creator_name} · "
-                    f"Silver: {item['gross_silver']:,} · "
-                    f"Gremio: {item['guild_silver']:,} · "
-                    f"Para repartir: {item['distributed_silver']:,}"
+                embed.add_field(
+                    name=f"Actividad #{item['id']} · {item['title']}"[:256],
+                    value=(
+                        f"Organizó: {creator}\n"
+                        f"Inicio: {_format_utc(item['starts_at'])}\n"
+                        f"Silver: {item['gross_silver']:,} · "
+                        f"Gremio: {item['guild_silver']:,} · "
+                        f"Para repartir: {item['distributed_silver']:,}\n"
+                        f"Asistentes: {item['attendee_count']}"
+                    ),
+                    inline=False,
                 )
-                attendee_names = [
-                    names[user_id] for user_id in item["attendee_ids"]
-                ]
-                if not attendee_names:
-                    activity_lines.append("Participantes: ninguno marcado como asistente.")
-                    continue
-                current = "Participantes: "
-                for attendee_name in attendee_names:
-                    candidate = (
-                        f"{current}, {attendee_name}"
-                        if current != "Participantes: "
-                        else f"{current}{attendee_name}"
-                    )
-                    if len(candidate) > 1600:
-                        activity_lines.append(current)
-                        current = f"Participantes (continuación): {attendee_name}"
-                    else:
-                        current = candidate
-                activity_lines.append(current)
-            if not activity_lines:
-                activity_lines.append("Esta cuenta no tiene actividades asociadas.")
-            activity_chunks: list[str] = []
-            activity_chunk = ""
-            for line in activity_lines:
-                candidate = (
-                    f"{activity_chunk}\n{line}" if activity_chunk else line
-                )
-                if len(candidate) > 3500 and activity_chunk:
-                    activity_chunks.append(activity_chunk)
-                    activity_chunk = line
-                else:
-                    activity_chunk = candidate
-            if activity_chunk:
-                activity_chunks.append(activity_chunk)
-            for index, chunk in enumerate(activity_chunks, start=1):
-                activity_embed = discord.Embed(
-                    title=f"📋 Actividades incluidas · cuenta #{settlement.id}",
-                    description=chunk,
-                    color=status_color,
-                )
-                activity_embed.set_footer(
-                    text=f"Listado {index}/{len(activity_chunks)}"
-                )
-                await interaction.followup.send(
-                    embed=activity_embed, ephemeral=True
-                )
-            chunks: list[str] = []
-            current = ""
-            for line in payout_lines:
-                candidate = f"{current}\n{line}" if current else line
-                if len(candidate) > 3500 and current:
-                    chunks.append(current)
-                    current = line
-                else:
-                    current = candidate
-            if current:
-                chunks.append(current)
-            for index, chunk in enumerate(chunks, start=1):
-                details_embed = discord.Embed(
-                    title=f"👥 Pagos por miembro · cuenta #{settlement.id}",
-                    description=chunk,
-                    color=status_color,
-                )
-                details_embed.set_footer(text=f"Listado {index}/{len(chunks)}")
-                await interaction.followup.send(embed=details_embed, ephemeral=True)
+            if not activities:
+                embed.description += "\nEsta cuenta no tiene actividades."
+            embed.set_footer(text=f"Actividades · página {page + 1}/{total_pages}")
+            return embed, total_pages
+
+        page_size = 12
+        total_pages = max(1, (len(payouts) + page_size - 1) // page_size)
+        first = page * page_size
+        member_ids = {
+            item["discord_user_id"] for item in payouts[first : first + page_size]
+        }
+        names = await self._display_member_names(guild, member_ids)
+        lines = [
+            f"{'✅' if item['status'] == 'paid' else '🕓'} "
+            f"**{names[item['discord_user_id']]}** — {item['amount']:,} Silver · "
+            f"{'Pagado' if item['status'] == 'paid' else 'Pendiente'}"
+            for item in payouts[first : first + page_size]
+        ]
+        embed.add_field(
+            name="Estado de pagos",
+            value="\n".join(lines) if lines else "No hay pagos asignados.",
+            inline=False,
+        )
+        embed.set_footer(text=f"Miembros · página {page + 1}/{total_pages}")
+        return embed, total_pages
+
+    @app_commands.command(
+        name="pagos",
+        description="Abre un panel para consultar cuentas de pago.",
+    )
+    @app_commands.guild_only()
+    async def list_silver_payments(self, interaction: discord.Interaction) -> None:
+        if not await self._deny_unless_authorized(interaction, "activity.economy"):
+            return
+        guild = _guild(interaction)
+        await interaction.response.defer(ephemeral=True)
+        settlements = await self.service.list_recent_settlements(guild.id, limit=25)
+        settlements = (
+            [item for item in settlements if item.status == "open"]
+            + [item for item in settlements if item.status != "open"]
+        )
+        if not settlements:
+            await interaction.edit_original_response(
+                content="Todavía no hay cuentas de pago."
+            )
+            return
+        details = await self.service.get_settlement_details(guild.id, settlements[0].id)
+        if details is None:
+            await interaction.edit_original_response(
+                content="No encontré la cuenta de pago más reciente."
+            )
+            return
+        embed, _ = await self._payments_panel_embed(
+            guild, details, "summary", 0
+        )
+        await interaction.followup.send(
+            embed=embed,
+            view=PaymentsPanelView(
+                self,
+                settlements,
+                interaction.user.id,
+                has_unpaid_payouts=any(
+                    item["status"] == "unpaid" for item in details["payouts"]
+                ),
+            ),
+            ephemeral=True,
+        )
 
     async def _request_payout_batch(
         self,
@@ -2237,11 +2472,11 @@ class ActivityCog(commands.Cog):
 
     @app_commands.command(
         name="historial_purgar",
-        description="Prepara la eliminación permanente de actividades por periodo o completa.",
+        description="Previsualiza y elimina permanentemente actividades y cuentas de pago asociadas.",
     )
     @app_commands.describe(
-        desde="Inicio UTC inclusivo, por ejemplo 2026-10-01 00:00. Déjalo vacío para todo el historial.",
-        hasta="Fin UTC inclusivo, por ejemplo 2026-10-31 23:59. Déjalo vacío para todo el historial.",
+        desde="Inicio UTC inclusivo. Déjalo vacío para todo el historial.",
+        hasta="Fin UTC inclusivo. Déjalo vacío para todo el historial.",
     )
     @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
@@ -2277,80 +2512,62 @@ class ActivityCog(commands.Cog):
             guild.id, start_at, end_at
         )
         activities = preview["activities"]
-        protected_activities = preview["protected_activities"]
-        if not activities and not protected_activities:
+        settlement_ids = preview["settlement_ids"]
+        if not activities and not settlement_ids:
             await interaction.followup.send(
-                "No hay actividades en el periodo para eliminar ni protegidas por "
-                "cuentas de pago.",
+                "No hay actividades ni cuentas de pago en el periodo.",
                 ephemeral=True,
             )
             return
+
         activity_ids = [item["id"] for item in activities]
-        titles = "\n".join(
-            f"• #{item['id']} {item['title']}" for item in activities[:8]
-        )
-        more = len(activities) - 8
-        if more > 0:
-            titles += f"\n• y {more} actividad(es) más"
+        activity_lines = []
+        for item in activities[:10]:
+            creator_user_id = item["creator_user_id"]
+            creator = f"<@{creator_user_id}>" if creator_user_id else "No disponible"
+            activity_lines.append(
+                f"• **#{item['id']} {item['title']}** · "
+                f"{_activity_status_label(item['status'])} · Creador: {creator}"
+            )
+        if len(activities) > 10:
+            activity_lines.append(f"• y {len(activities) - 10} actividad(es) más")
         period = (
-            f"{_format_utc(start_at)} — {_format_utc(end_at - timedelta(microseconds=1))}"
+            f"{_format_utc(start_at)} — "
+            f"{_format_utc(end_at - timedelta(microseconds=1))}"
             if start_at is not None and end_at is not None
             else "todo el historial"
         )
-        status_counts = preview["status_counts"]
+        counts = preview["status_counts"]
         state_summary = (
-            f"Abiertas {status_counts.get('open', 0)} · "
-            f"Cerradas {status_counts.get('closed', 0)} · "
-            f"Finalizadas {status_counts.get('completed', 0)} · "
-            f"Archivadas sin realizar {status_counts.get('cancelled', 0)} · "
-            f"Archivadas {status_counts.get('archived', 0)}"
+            f"Abiertas {counts.get('open', 0)} · "
+            f"Cerradas {counts.get('closed', 0)} · "
+            f"Finalizadas {counts.get('completed', 0)} · "
+            f"Archivadas sin realizar {counts.get('cancelled', 0)} · "
+            f"Archivadas {counts.get('archived', 0)}"
         )
-        deletion_preview = (
-            f"Se eliminarán **{len(activities)}** actividades de todos los estados "
-            "y sus inscripciones, asistencia, resultados, Silver, botín y movimientos.\n"
-            f"Estados incluidos: {state_summary}.\n\n{titles}\n\n"
-            "La auditoría permanecerá como registro de la eliminación. "
-            "Confirma para borrar permanentemente."
-            if activities
-            else "No hay actividades que se puedan eliminar; las que coinciden "
-            "están protegidas por cuentas de pago."
+        lines = "\n".join(activity_lines) or "No hay actividades asociadas."
+        extension_note = (
+            "Si una cuenta incluye actividades fuera del periodo, esas actividades "
+            "también se incluyen para borrar la cuenta completa."
+            if start_at is not None or end_at is not None
+            else ""
         )
         await interaction.followup.send(
-            f"**Vista previa de limpieza** · {period}\n{deletion_preview}\n\n"
-            f"Se conservarán {preview['protected_count']} actividades vinculadas "
-            "a cuentas de pago abiertas o liquidadas. El detalle aparece a continuación.",
-            view=(
-                ActivityHistoryPurgeConfirmationView(
-                    self, activity_ids, interaction.user.id
-                )
-                if activity_ids
-                else None
+            f"**Vista previa de eliminación permanente** · {period}\n"
+            f"Se eliminarán **{len(activities)} actividades** de todos los estados "
+            f"({state_summary}), **{preview['settlement_count']} cuentas de pago** "
+            f"({preview['open_settlement_count']} abiertas) y "
+            f"**{preview['unpaid_payout_count']} pagos pendientes**, junto con "
+            "inscripciones, asistencia, resultados, Silver y botín.\n\n"
+            f"{lines}\n\n"
+            f"{extension_note}\n"
+            "La auditoría conservará quién realizó la limpieza y qué se eliminó. "
+            "Confirma para continuar.",
+            view=ActivityHistoryPurgeConfirmationView(
+                self, activity_ids, settlement_ids, interaction.user.id
             ),
             ephemeral=True,
         )
-        protected_lines = [
-            (
-                f"• Actividad **#{item['id']} {item['title']}** · "
-                f"cuenta **#{item['settlement_id']}** "
-                f"({'abierta' if item['settlement_status'] == 'open' else 'liquidada'}) · "
-                f"{item['unpaid_count']}/{item['payout_count']} pagos pendientes"
-            )
-            for item in protected_activities
-        ]
-        if protected_lines:
-            chunks: list[str] = []
-            current = "**Actividades protegidas por pagos:**"
-            for line in protected_lines:
-                candidate = f"{current}\n{line}"
-                if len(candidate) > 1800 and current:
-                    chunks.append(current)
-                    current = line
-                else:
-                    current = candidate
-            if current:
-                chunks.append(current)
-            for chunk in chunks:
-                await interaction.followup.send(chunk, ephemeral=True)
 
     @app_commands.command(
         name="actividad_estado",
