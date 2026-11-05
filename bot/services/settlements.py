@@ -1,15 +1,49 @@
 from datetime import datetime, timezone
+from typing import TypedDict
 
 from sqlalchemy import func, select
 
 from bot.models import (
     Activity,
+    Attendance,
+    Enrollment,
     GuildMember,
     SilverSettlement,
     SilverSettlementActivity,
     SilverSettlementPayout,
 )
 from bot.services.common import ServiceBase, _snapshot
+from bot.services.reporting import _activity_silver_total
+
+
+class SettlementActivityDetails(TypedDict):
+    id: int
+    title: str
+    starts_at: datetime
+    creator_user_id: int | None
+    gross_silver: int
+    guild_silver: int
+    distributed_silver: int
+    attendee_count: int
+    attendee_ids: list[int]
+    has_silver: bool
+
+
+class SettlementPayoutDetails(TypedDict):
+    id: int
+    discord_user_id: int
+    amount: int
+    status: str
+    paid_at: datetime | None
+
+
+class SettlementDetails(TypedDict):
+    settlement: SilverSettlement
+    payouts: list[SettlementPayoutDetails]
+    activity_ids: list[int]
+    activities: list[SettlementActivityDetails]
+    paid_count: int
+    total_count: int
 
 
 class SettlementOperations(ServiceBase):
@@ -38,6 +72,11 @@ class SettlementOperations(ServiceBase):
             titles = ", ".join(item["title"] for item in report["missing_silver"])
             raise ValueError(
                 f"Registra el Silver antes de crear el pago. Falta en: {titles}."
+            )
+        if report["missing_results"]:
+            titles = ", ".join(item["title"] for item in report["missing_results"])
+            raise ValueError(
+                f"Registra el resultado antes de crear el pago. Falta en: {titles}."
             )
         if report["unassigned_silver"]:
             titles = ", ".join(
@@ -216,7 +255,7 @@ class SettlementOperations(ServiceBase):
 
     async def get_settlement_details(
         self, guild_id: int, settlement_id: int
-    ) -> dict[str, object] | None:
+    ) -> SettlementDetails | None:
         async with self.sessions() as session:
             settlement = await session.scalar(
                 select(SilverSettlement).where(
@@ -243,13 +282,66 @@ class SettlementOperations(ServiceBase):
                 )
                 .order_by(GuildMember.discord_user_id)
             )
-            activity_ids = list(
+            activities = list(
                 await session.scalars(
-                    select(SilverSettlementActivity.activity_id)
+                    select(Activity)
+                    .join(
+                        SilverSettlementActivity,
+                        SilverSettlementActivity.activity_id == Activity.id,
+                    )
                     .where(SilverSettlementActivity.settlement_id == settlement.id)
-                    .order_by(SilverSettlementActivity.activity_id)
+                    .order_by(Activity.starts_at, Activity.id)
                 )
             )
+            activity_details: list[SettlementActivityDetails] = []
+            for activity in activities:
+                gross_silver, has_silver = await _activity_silver_total(
+                    session, activity.id
+                )
+                attendee_count = await session.scalar(
+                    select(func.count(func.distinct(GuildMember.discord_user_id)))
+                    .join(Enrollment, Enrollment.guild_member_id == GuildMember.id)
+                    .join(Attendance, Attendance.enrollment_id == Enrollment.id)
+                    .where(
+                        Enrollment.activity_id == activity.id,
+                        Attendance.status == "present",
+                    )
+                )
+                attendee_ids = list(
+                    await session.scalars(
+                        select(GuildMember.discord_user_id)
+                        .join(Enrollment, Enrollment.guild_member_id == GuildMember.id)
+                        .join(Attendance, Attendance.enrollment_id == Enrollment.id)
+                        .where(
+                            Enrollment.activity_id == activity.id,
+                            Attendance.status == "present",
+                        )
+                        .distinct()
+                        .order_by(GuildMember.discord_user_id)
+                    )
+                )
+                creator_user_id = await session.scalar(
+                    select(GuildMember.discord_user_id).where(
+                        GuildMember.id == activity.creator_member_id
+                    )
+                )
+                guild_silver = gross_silver * settlement.guild_percent // 100
+                activity_details.append(
+                    {
+                        "id": activity.id,
+                        "title": activity.title,
+                        "starts_at": activity.starts_at,
+                        "creator_user_id": creator_user_id,
+                        "gross_silver": gross_silver,
+                        "guild_silver": guild_silver,
+                        "distributed_silver": (
+                            gross_silver - guild_silver if attendee_count else 0
+                        ),
+                        "attendee_count": attendee_count or 0,
+                        "attendee_ids": attendee_ids,
+                        "has_silver": has_silver,
+                    }
+                )
             paid_count = await session.scalar(
                 select(func.count(SilverSettlementPayout.id)).where(
                     SilverSettlementPayout.settlement_id == settlement.id,
@@ -273,7 +365,8 @@ class SettlementOperations(ServiceBase):
                     }
                     for row in payout_rows
                 ],
-                "activity_ids": activity_ids,
+                "activity_ids": [activity.id for activity in activities],
+                "activities": activity_details,
                 "paid_count": paid_count or 0,
                 "total_count": total_count or 0,
             }
@@ -562,4 +655,3 @@ class SettlementOperations(ServiceBase):
                 "closed": closed,
                 "archived_activity_ids": archived_ids,
             }
-

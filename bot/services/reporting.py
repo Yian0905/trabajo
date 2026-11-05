@@ -1,7 +1,9 @@
 from datetime import datetime
+from typing import TypedDict
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import case, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.models import (
     Activity,
@@ -18,6 +20,92 @@ from bot.models import (
     SilverSettlementActivity,
 )
 from bot.services.common import ServiceBase, _snapshot
+
+
+class MissingSilverActivity(TypedDict):
+    id: int
+    title: str
+
+
+class SilverActivityReport(TypedDict):
+    id: int
+    title: str
+    starts_at: datetime
+    creator_user_id: int | None
+    gross_silver: int
+    guild_silver: int
+    distributed_silver: int
+    attendee_ids: list[int]
+    payouts: dict[int, int]
+    has_silver: bool
+    has_result: bool
+
+
+class SilverParticipantTotals(TypedDict):
+    activities: int
+    silver: int
+
+
+class SilverDistributionReport(TypedDict):
+    activities: list[SilverActivityReport]
+    participants: dict[int, SilverParticipantTotals]
+    gross_silver: int
+    guild_silver: int
+    distributed_silver: int
+    unassigned_silver: int
+    missing_silver: list[MissingSilverActivity]
+    missing_results: list[MissingSilverActivity]
+    already_settled: int
+
+
+async def _activity_silver_total(
+    session: AsyncSession, activity_id: int
+) -> tuple[int, bool]:
+    from bot.services.records import _TOTAL_SILVER_DESCRIPTION
+
+    total_record = await session.scalar(
+        select(ActivityCashFlow)
+        .where(
+            ActivityCashFlow.activity_id == activity_id,
+            ActivityCashFlow.kind == "income",
+            ActivityCashFlow.description == _TOTAL_SILVER_DESCRIPTION,
+        )
+        .order_by(ActivityCashFlow.id)
+        .limit(1)
+    )
+    if total_record is not None:
+        return total_record.amount, True
+
+    legacy_income = await session.scalar(
+        select(func.coalesce(func.sum(ActivityCashFlow.amount), 0)).where(
+            ActivityCashFlow.activity_id == activity_id,
+            ActivityCashFlow.kind == "income",
+            ActivityCashFlow.description != _TOTAL_SILVER_DESCRIPTION,
+        )
+    )
+    legacy_loot_silver = await session.scalar(
+        select(func.coalesce(func.sum(ActivityLoot.actual_silver), 0)).where(
+            ActivityLoot.activity_id == activity_id,
+            ActivityLoot.actual_silver.is_not(None),
+        )
+    )
+    legacy_income_count = await session.scalar(
+        select(func.count(ActivityCashFlow.id)).where(
+            ActivityCashFlow.activity_id == activity_id,
+            ActivityCashFlow.kind == "income",
+            ActivityCashFlow.description != _TOTAL_SILVER_DESCRIPTION,
+        )
+    )
+    legacy_loot_count = await session.scalar(
+        select(func.count(ActivityLoot.id)).where(
+            ActivityLoot.activity_id == activity_id,
+            ActivityLoot.actual_silver.is_not(None),
+        )
+    )
+    return (
+        int(legacy_income or 0) + int(legacy_loot_silver or 0),
+        bool(legacy_income_count or legacy_loot_count),
+    )
 
 
 class ReportingOperations(ServiceBase):
@@ -217,9 +305,7 @@ class ReportingOperations(ServiceBase):
         start_at: datetime,
         end_at: datetime,
         guild_percent: int,
-    ) -> dict[str, object]:
-        from bot.services.records import _TOTAL_SILVER_DESCRIPTION
-
+    ) -> SilverDistributionReport:
         async with self.sessions() as session:
             settled_activity_ids = (
                 select(SilverSettlementActivity.activity_id)
@@ -259,9 +345,17 @@ class ReportingOperations(ServiceBase):
                     .order_by(Activity.starts_at, Activity.id)
                 )
             )
-            participant_totals: dict[int, dict[str, int]] = {}
-            activity_reports: list[dict[str, object]] = []
-            totals: dict[str, object] = {
+            participant_totals: dict[int, SilverParticipantTotals] = {}
+            activity_reports: list[SilverActivityReport] = []
+            activity_ids = [activity.id for activity in activities]
+            result_activity_ids = set(
+                await session.scalars(
+                    select(ActivityResult.activity_id).where(
+                        ActivityResult.activity_id.in_(activity_ids)
+                    )
+                )
+            ) if activity_ids else set()
+            totals: SilverDistributionReport = {
                 "activities": activity_reports,
                 "participants": participant_totals,
                 "gross_silver": 0,
@@ -269,52 +363,14 @@ class ReportingOperations(ServiceBase):
                 "distributed_silver": 0,
                 "unassigned_silver": 0,
                 "missing_silver": [],
+                "missing_results": [],
                 "already_settled": settled_count or 0,
             }
 
             for activity in activities:
-                total_record = await session.scalar(
-                    select(ActivityCashFlow)
-                    .where(
-                        ActivityCashFlow.activity_id == activity.id,
-                        ActivityCashFlow.kind == "income",
-                        ActivityCashFlow.description == _TOTAL_SILVER_DESCRIPTION,
-                    )
-                    .order_by(ActivityCashFlow.id)
-                    .limit(1)
+                gross_silver, has_silver = await _activity_silver_total(
+                    session, activity.id
                 )
-                if total_record is not None:
-                    gross_silver = total_record.amount
-                    has_silver = True
-                else:
-                    legacy_income = await session.scalar(
-                        select(func.coalesce(func.sum(ActivityCashFlow.amount), 0)).where(
-                            ActivityCashFlow.activity_id == activity.id,
-                            ActivityCashFlow.kind == "income",
-                            ActivityCashFlow.description != _TOTAL_SILVER_DESCRIPTION,
-                        )
-                    )
-                    legacy_loot_silver = await session.scalar(
-                        select(func.coalesce(func.sum(ActivityLoot.actual_silver), 0)).where(
-                            ActivityLoot.activity_id == activity.id,
-                            ActivityLoot.actual_silver.is_not(None),
-                        )
-                    )
-                    legacy_income_count = await session.scalar(
-                        select(func.count(ActivityCashFlow.id)).where(
-                            ActivityCashFlow.activity_id == activity.id,
-                            ActivityCashFlow.kind == "income",
-                            ActivityCashFlow.description != _TOTAL_SILVER_DESCRIPTION,
-                        )
-                    )
-                    legacy_loot_count = await session.scalar(
-                        select(func.count(ActivityLoot.id)).where(
-                            ActivityLoot.activity_id == activity.id,
-                            ActivityLoot.actual_silver.is_not(None),
-                        )
-                    )
-                    gross_silver = int(legacy_income or 0) + int(legacy_loot_silver or 0)
-                    has_silver = bool(legacy_income_count or legacy_loot_count)
 
                 attendee_ids = list(
                     await session.scalars(
@@ -327,6 +383,11 @@ class ReportingOperations(ServiceBase):
                         )
                         .distinct()
                         .order_by(GuildMember.discord_user_id)
+                    )
+                )
+                creator_user_id = await session.scalar(
+                    select(GuildMember.discord_user_id).where(
+                        GuildMember.id == activity.creator_member_id
                     )
                 )
                 guild_silver = gross_silver * guild_percent // 100
@@ -343,18 +404,19 @@ class ReportingOperations(ServiceBase):
                         participant["activities"] += 1
                         participant["silver"] += share
                 else:
-                    totals["unassigned_silver"] = (
-                        int(totals["unassigned_silver"]) + distributable
-                    )
+                    totals["unassigned_silver"] += distributable
 
-                totals["gross_silver"] = int(totals["gross_silver"]) + gross_silver
-                totals["guild_silver"] = int(totals["guild_silver"]) + guild_silver
+                totals["gross_silver"] += gross_silver
+                totals["guild_silver"] += guild_silver
                 if attendee_ids:
-                    totals["distributed_silver"] = (
-                        int(totals["distributed_silver"]) + distributable
-                    )
+                    totals["distributed_silver"] += distributable
                 if not has_silver:
                     totals["missing_silver"].append(
+                        {"id": activity.id, "title": activity.title}
+                    )
+                has_result = activity.id in result_activity_ids
+                if not has_result:
+                    totals["missing_results"].append(
                         {"id": activity.id, "title": activity.title}
                     )
                 activity_reports.append(
@@ -362,12 +424,14 @@ class ReportingOperations(ServiceBase):
                         "id": activity.id,
                         "title": activity.title,
                         "starts_at": activity.starts_at,
+                        "creator_user_id": creator_user_id,
                         "gross_silver": gross_silver,
                         "guild_silver": guild_silver,
                         "distributed_silver": distributable if attendee_ids else 0,
                         "attendee_ids": attendee_ids,
                         "payouts": payouts,
                         "has_silver": has_silver,
+                        "has_result": has_result,
                     }
                 )
 

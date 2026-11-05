@@ -159,7 +159,7 @@ class ActivityRoleView(discord.ui.View):
         if len(roles) <= 20 and self.status in {"open", "closed", "completed"}:
             self._add_activity_action(activity_id, "Cerrar", "open")
             self._add_activity_action(activity_id, "Finalizar", "closed")
-            self._add_activity_action(activity_id, "Silver", "completed")
+            self._add_activity_action(activity_id, "Registrar Silver", "completed")
 
     def _add_activity_action(
         self, activity_id: int, label: str, available_status: str
@@ -502,47 +502,43 @@ class ActivityHistoryPurgeConfirmationView(discord.ui.View):
         )
 
 
-class AttendanceBulkView(discord.ui.View):
+class AttendanceDetailsModal(discord.ui.Modal, title="Detalles de asistencia"):
+    arrival = discord.ui.TextInput(
+        label="Llegada UTC (opcional)",
+        placeholder="YYYY-MM-DD HH:MM; si está vacío, usa la hora actual",
+        max_length=32,
+        required=False,
+    )
+    departure = discord.ui.TextInput(
+        label="Salida UTC (opcional)",
+        placeholder="YYYY-MM-DD HH:MM",
+        max_length=32,
+        required=False,
+    )
+    notes = discord.ui.TextInput(
+        label="Notas (opcional)",
+        max_length=500,
+        required=False,
+    )
+
     def __init__(
-        self, cog: "ActivityCog", activity_id: int, owner_user_id: int
+        self,
+        cog: "ActivityCog",
+        activity_id: int,
+        target_user_ids: list[int],
+        status: str,
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=180)
         self.cog = cog
         self.activity_id = activity_id
-        self.owner_user_id = owner_user_id
-        self.selected_user_ids: list[int] = []
-        self.members = discord.ui.UserSelect(
-            placeholder="Selecciona hasta 25 inscritos que asistieron",
-            min_values=1,
-            max_values=25,
-        )
-        self.members.callback = self._remember_selection
-        self.add_item(self.members)
+        self.target_user_ids = target_user_ids
+        self.status = status
 
-    async def _remember_selection(
-        self, interaction: discord.Interaction
-    ) -> None:
-        if interaction.user.id != self.owner_user_id:
-            await interaction.response.send_message(
-                "Solo quien abrió esta lista puede seleccionarlos.",
-                ephemeral=True,
-            )
-            return
-        self.selected_user_ids = [member.id for member in self.members.values]
-        await interaction.response.defer()
-
-    @discord.ui.button(label="Guardar asistencia", style=discord.ButtonStyle.success)
-    async def save_attendance(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        if interaction.user.id != self.owner_user_id:
-            await interaction.response.send_message(
-                "Solo quien abrió esta lista puede guardarla.", ephemeral=True
-            )
-            return
+    async def on_submit(self, interaction: discord.Interaction) -> None:
         if interaction.guild is None:
             await interaction.response.send_message(
-                "Usa este selector dentro del servidor.", ephemeral=True
+                "Usa este formulario dentro del servidor.",
+                ephemeral=True,
             )
             return
         if not await self.cog._authorized(
@@ -552,29 +548,181 @@ class AttendanceBulkView(discord.ui.View):
                 "Ya no tienes permiso para registrar asistencia.", ephemeral=True
             )
             return
-        user_ids = self.selected_user_ids
-        if not user_ids:
-            await interaction.response.send_message(
-                "Primero selecciona a quienes asistieron.", ephemeral=True
-            )
-            return
         try:
-            count = await self.cog.service.mark_attendance_present_bulk(
-                guild_id=interaction.guild.id,
-                guild_name=interaction.guild.name,
-                actor_user_id=interaction.user.id,
-                activity_id=self.activity_id,
-                target_user_ids=user_ids,
+            arrived_at = (
+                _parse_datetime(str(self.arrival.value))
+                if str(self.arrival.value).strip()
+                else (
+                    datetime.now(timezone.utc)
+                    if self.status == "present"
+                    else None
+                )
+            )
+            left_at = (
+                _parse_datetime(str(self.departure.value))
+                if str(self.departure.value).strip()
+                else None
             )
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
             return
+        try:
+            count = await self.cog.service.mark_attendance_bulk(
+                guild_id=interaction.guild.id,
+                guild_name=interaction.guild.name,
+                actor_user_id=interaction.user.id,
+                activity_id=self.activity_id,
+                target_user_ids=self.target_user_ids,
+                status=self.status,
+                arrived_at=arrived_at,
+                left_at=left_at,
+                notes=str(self.notes.value),
+            )
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"Registré la asistencia de **{count}** participante(s): "
+            f"**{self.status}**.",
+            ephemeral=True,
+        )
+
+
+class AttendanceView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "ActivityCog",
+        activity_id: int,
+        owner_user_id: int,
+        participants: list[tuple[int, str]],
+        *,
+        page: int = 0,
+        status: str = "present",
+    ) -> None:
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.activity_id = activity_id
+        self.owner_user_id = owner_user_id
+        self.participants = participants
+        self.page = page
+        self.selected_user_ids: list[int] = []
+        self.status = status
+        page_participants = participants[page * 25 : (page + 1) * 25]
+        self.members = discord.ui.Select(
+            placeholder="Elige hasta 25 inscritos confirmados",
+            min_values=1,
+            max_values=min(25, len(page_participants)),
+            options=[
+                discord.SelectOption(
+                    label=name[:100],
+                    value=str(user_id),
+                )
+                for user_id, name in page_participants
+            ],
+            row=0,
+        )
+        self.members.callback = self._remember_selection
+        self.add_item(self.members)
+        self.attendance_status = discord.ui.Select(
+            placeholder="Estado de asistencia",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label=label,
+                    value=value,
+                    default=value == status,
+                )
+                for label, value in (
+                    ("Asistió", "present"),
+                    ("Ausente", "absent"),
+                    ("Justificado", "excused"),
+                )
+            ],
+            row=1,
+        )
+        self.attendance_status.callback = self._remember_status
+        self.add_item(self.attendance_status)
+        self.previous_page.disabled = page == 0
+        self.next_page.disabled = (page + 1) * 25 >= len(participants)
+
+    async def _remember_selection(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien abrió esta lista puede seleccionar participantes.",
+                ephemeral=True,
+            )
+            return
+        self.selected_user_ids = [int(value) for value in self.members.values]
+        await interaction.response.defer()
+
+    async def _remember_status(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien abrió esta lista puede cambiar el estado.",
+                ephemeral=True,
+            )
+            return
+        self.status = self.attendance_status.values[0]
+        await interaction.response.defer()
+
+    async def _change_page(
+        self, interaction: discord.Interaction, page: int
+    ) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien abrió esta lista puede navegarla.", ephemeral=True
+            )
+            return
         await interaction.response.edit_message(
-            content=(
-                f"Registré como **Asistió** a {count} persona(s). "
-                "Vuelve a usar /asistencia_lote para marcar otro grupo."
-            ),
-            view=None,
+            view=AttendanceView(
+                self.cog,
+                self.activity_id,
+                self.owner_user_id,
+                self.participants,
+                page=page,
+                status=self.status,
+            )
+        )
+
+    @discord.ui.button(
+        label="Anterior", style=discord.ButtonStyle.secondary, row=2
+    )
+    async def previous_page(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await self._change_page(interaction, self.page - 1)
+
+    @discord.ui.button(
+        label="Siguiente", style=discord.ButtonStyle.secondary, row=2
+    )
+    async def next_page(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await self._change_page(interaction, self.page + 1)
+
+    @discord.ui.button(label="Continuar", style=discord.ButtonStyle.success, row=2)
+    async def continue_to_details(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if interaction.user.id != self.owner_user_id:
+            await interaction.response.send_message(
+                "Solo quien abrió esta lista puede guardar asistencia.",
+                ephemeral=True,
+            )
+            return
+        if not self.selected_user_ids:
+            await interaction.response.send_message(
+                "Primero selecciona a quienes quieres marcar.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(
+            AttendanceDetailsModal(
+                self.cog,
+                self.activity_id,
+                self.selected_user_ids,
+                self.status,
+            )
         )
 
 
@@ -734,14 +882,88 @@ class WeeklyReportSettlementView(discord.ui.View):
         except ValueError as error:
             await interaction.followup.send(str(error), ephemeral=True)
             return
+        details = await self.cog.service.get_settlement_details(
+            interaction.guild.id, settlement.id
+        )
+        if details is None:
+            await interaction.edit_original_response(view=None)
+            await interaction.followup.send(
+                f"Se creó la cuenta **#{settlement.id}**, pero no pude cargar su "
+                "detalle. Consulta `/pagos` para revisarla.",
+                ephemeral=True,
+            )
+            return
+        activity_reports = details["activities"]
+        user_ids = {
+            user_id
+            for item in activity_reports
+            for user_id in item["attendee_ids"]
+        }
+        user_ids.update(
+            item["creator_user_id"]
+            for item in activity_reports
+            if item["creator_user_id"] is not None
+        )
+        names = await self.cog._display_member_names(interaction.guild, user_ids)
         await interaction.edit_original_response(view=None)
         await interaction.followup.send(
             f"Cuenta de pago **#{settlement.id}** creada con el mismo periodo y "
             f"porcentaje del informe. Total: **{settlement.gross_silver:,} Silver**; "
             f"gremio: **{settlement.guild_silver:,}**; miembros: "
-            f"**{settlement.distributed_silver:,}**. Usa /pagos para revisar y marcar pagos.",
+            f"**{settlement.distributed_silver:,}**. Usa `/pagos` para revisar "
+            "y marcar los pagos.",
             ephemeral=True,
         )
+        lines: list[str] = []
+        for item in activity_reports:
+            creator_user_id = item["creator_user_id"]
+            creator_name = (
+                names.get(creator_user_id, f"<@{creator_user_id}>")
+                if creator_user_id is not None
+                else "No disponible"
+            )
+            attendee_names = ", ".join(
+                names[user_id] for user_id in item["attendee_ids"]
+            ) or "Sin asistentes"
+            lines.append(
+                f"**#{item['id']} {item['title']}** · "
+                f"Creador: {creator_name} · "
+                f"Silver: {item['gross_silver']:,} · "
+                f"Participantes: {attendee_names}"
+            )
+        chunks: list[str] = []
+        current = ""
+        for line in lines:
+            remaining = line
+            while len(remaining) > 1600:
+                split_at = remaining.rfind(", ", 0, 1600)
+                if split_at < 1:
+                    split_at = 1600
+                piece = remaining[:split_at]
+                candidate = f"{current}\n{piece}" if current else piece
+                if len(candidate) > 1800 and current:
+                    chunks.append(current)
+                    current = piece
+                else:
+                    current = candidate
+                remaining = remaining[split_at:].lstrip(", ")
+            candidate = f"{current}\n{remaining}" if current else remaining
+            if len(candidate) > 1800 and current:
+                chunks.append(current)
+                current = remaining
+            else:
+                current = candidate
+        if current:
+            chunks.append(current)
+        for chunk in chunks:
+            await interaction.followup.send(
+                embed=discord.Embed(
+                    title=f"Actividades incluidas · cuenta #{settlement.id}",
+                    description=chunk,
+                    color=discord.Color.gold(),
+                ),
+                ephemeral=True,
+            )
 
 
 class ActivityCog(commands.Cog):
@@ -1353,8 +1575,8 @@ class ActivityCog(commands.Cog):
         description="Calcula el Silver y reparto de actividades finalizadas en un periodo UTC.",
     )
     @app_commands.describe(
-        desde="Inicio UTC, por ejemplo 2026-10-26 00:00. Si se omite, usa el lunes de esta semana.",
-        hasta="Fin UTC inclusivo, por ejemplo 2026-11-01 23:59. Si se omite, usa el domingo de esta semana.",
+        desde="Inicio UTC. Si se omite, usa la semana UTC anterior completa.",
+        hasta="Fin UTC inclusivo. Si se omite, usa la semana UTC anterior completa.",
         porcentaje_gremio="Porcentaje opcional que se retiene para el gremio (0 a 100).",
     )
     @app_commands.guild_only()
@@ -1370,7 +1592,7 @@ class ActivityCog(commands.Cog):
         guild = _guild(interaction)
         if (desde is None) != (hasta is None):
             await interaction.response.send_message(
-                "Indica tanto 'desde' como 'hasta', o deja ambos vacíos para usar la semana UTC actual.",
+                "Indica tanto 'desde' como 'hasta', o deja ambos vacíos para usar la semana UTC anterior completa.",
                 ephemeral=True,
             )
             return
@@ -1383,9 +1605,10 @@ class ActivityCog(commands.Cog):
                 end_at = _exclusive_end_datetime(hasta)
             else:
                 now = datetime.now(timezone.utc)
-                start_at = now.replace(hour=0, minute=0, second=0, microsecond=0)
-                start_at -= timedelta(days=start_at.weekday())
-                end_at = start_at + timedelta(days=7)
+                end_at = now.replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                ) - timedelta(days=now.weekday())
+                start_at = end_at - timedelta(days=7)
                 end_inclusive = end_at - timedelta(minutes=1)
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
@@ -1403,6 +1626,9 @@ class ActivityCog(commands.Cog):
         user_ids = set(participants)
         for activity_report in activity_reports:
             user_ids.update(activity_report["attendee_ids"])
+            creator_user_id = activity_report["creator_user_id"]
+            if creator_user_id is not None:
+                user_ids.add(creator_user_id)
 
         names: dict[int, str] = {}
         for user_id in user_ids:
@@ -1455,8 +1681,19 @@ class ActivityCog(commands.Cog):
                 value=f"{len(report['missing_silver'])} actividades sin Silver",
                 inline=False,
             )
+        if report["missing_results"]:
+            summary_embed.add_field(
+                name="Resultado pendiente",
+                value=f"{len(report['missing_results'])} actividades sin resultado",
+                inline=False,
+            )
         summary_embed.set_footer(
             text="El reparto se calcula por actividad y luego se suma por miembro."
+        )
+        ready_for_settlement = bool(activity_reports) and bool(participants) and (
+            not report["missing_silver"]
+            and not report["missing_results"]
+            and not report["unassigned_silver"]
         )
         report_view = (
             WeeklyReportSettlementView(
@@ -1466,7 +1703,7 @@ class ActivityCog(commands.Cog):
                 end_at,
                 porcentaje_gremio,
             )
-            if activity_reports
+            if ready_for_settlement
             else None
         )
         await interaction.followup.send(
@@ -1475,24 +1712,31 @@ class ActivityCog(commands.Cog):
 
         lines: list[str] = []
         for item in activity_reports:
-            if not item["has_silver"]:
-                lines.append(f"⚠️ #{item['id']} {item['title']}: falta registrar el Silver.")
-                continue
-            if not item["attendee_ids"]:
-                lines.append(
-                    f"#{item['id']} {item['title']}: {item['gross_silver']:,} Silver; "
-                    f"sin asistencia marcada, queda sin repartir."
-                )
-                continue
-            shares = ", ".join(
-                f"{names[user_id]} {amount:,}"
+            creator_user_id = item["creator_user_id"]
+            creator_name = (
+                names.get(creator_user_id, f"<@{creator_user_id}>")
+                if creator_user_id is not None
+                else "No disponible"
+            )
+            attendee_details = ", ".join(
+                f"{names[user_id]} ({amount:,} Silver)"
                 for user_id, amount in item["payouts"].items()
+            ) or "Sin asistentes marcados"
+            line = (
+                f"**#{item['id']} {item['title']}** · "
+                f"{item['starts_at']:%Y-%m-%d} UTC · "
+                f"Organizó: {creator_name} · "
+                f"Silver total: {item['gross_silver']:,} · "
+                f"Gremio: {item['guild_silver']:,} · "
+                f"Participantes: {attendee_details}"
             )
-            lines.append(
-                f"#{item['id']} {item['title']}: total {item['gross_silver']:,}; "
-                f"gremio {item['guild_silver']:,}; dividido entre "
-                f"{len(item['attendee_ids'])}: {shares} Silver."
-            )
+            if not item["has_silver"]:
+                line += " · ⚠️ Falta registrar Silver"
+            if not item["has_result"]:
+                line += " · ⚠️ Falta registrar resultado"
+            if item["gross_silver"] and not item["attendee_ids"]:
+                line += " · Silver sin repartir"
+            lines.append(line)
         lines.append("\n**Acumulado por miembro (asistencias · Silver):**")
         if participants:
             lines.extend(
@@ -1534,128 +1778,6 @@ class ActivityCog(commands.Cog):
                 color=discord.Color.blurple(),
             )
             await interaction.followup.send(embed=detail_embed, ephemeral=True)
-
-    @app_commands.command(
-        name="pagar",
-        description="Crea la cuenta de pagos para actividades finalizadas.",
-    )
-    @app_commands.describe(
-        desde="Inicio UTC; si se omite, usa la semana UTC anterior completa.",
-        hasta="Fin UTC inclusivo; si se omite, usa la semana UTC anterior completa.",
-        porcentaje_gremio="Porcentaje del Silver de cada actividad que queda para el gremio.",
-    )
-    @app_commands.guild_only()
-    async def create_silver_payments(
-        self,
-        interaction: discord.Interaction,
-        desde: str | None = None,
-        hasta: str | None = None,
-        porcentaje_gremio: app_commands.Range[int, 0, 100] = 0,
-    ) -> None:
-        if not await self._deny_unless_authorized(interaction, "activity.economy"):
-            return
-        guild = _guild(interaction)
-        if (desde is None) != (hasta is None):
-            await interaction.response.send_message(
-                "Indica tanto 'desde' como 'hasta', o deja ambos vacíos para la semana UTC anterior.",
-                ephemeral=True,
-            )
-            return
-        try:
-            if desde is not None and hasta is not None:
-                start_at = _parse_datetime(desde)
-                end_inclusive = _parse_datetime(hasta)
-                if start_at > end_inclusive:
-                    raise ValueError("La fecha inicial debe ser anterior o igual a la final.")
-                end_at = end_inclusive + timedelta(minutes=1)
-            else:
-                now = datetime.now(timezone.utc)
-                this_monday = now.replace(
-                    hour=0, minute=0, second=0, microsecond=0
-                ) - timedelta(days=now.weekday())
-                end_at = this_monday
-                start_at = end_at - timedelta(days=7)
-                end_inclusive = end_at - timedelta(minutes=1)
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
-            return
-
-        await interaction.response.defer(ephemeral=True)
-        try:
-            settlement = await self.service.create_silver_settlement(
-                guild_id=guild.id,
-                guild_name=guild.name,
-                actor_user_id=interaction.user.id,
-                start_at=start_at,
-                end_at=end_at,
-                guild_percent=porcentaje_gremio,
-            )
-            details = await self.service.get_settlement_details(
-                guild.id, settlement.id
-            )
-        except ValueError as error:
-            await interaction.followup.send(str(error), ephemeral=True)
-            return
-        if details is None:
-            await interaction.followup.send(
-                "No pude recuperar la cuenta de pagos creada.", ephemeral=True
-            )
-            return
-        payouts = details["payouts"]
-        names = await self._display_member_names(
-            guild, {item["discord_user_id"] for item in payouts}
-        )
-        summary_embed = discord.Embed(
-            title=f"💰 Cuenta de pagos #{settlement.id}",
-            description=(
-                f"**Periodo UTC** · {start_at:%Y-%m-%d %H:%M} — "
-                f"{end_inclusive:%Y-%m-%d %H:%M}\n"
-                f"**{len(details['activity_ids'])} actividades** · "
-                f"Estado inicial: **No pagado**"
-            ),
-            color=discord.Color.gold(),
-        )
-        summary_embed.add_field(
-            name="Silver total", value=f"{settlement.gross_silver:,}", inline=True
-        )
-        summary_embed.add_field(
-            name=f"Fondo del gremio · {porcentaje_gremio}%",
-            value=f"{settlement.guild_silver:,}",
-            inline=True,
-        )
-        summary_embed.add_field(
-            name="Para miembros", value=f"{settlement.distributed_silver:,}", inline=True
-        )
-        summary_embed.add_field(
-            name="Pagos", value=f"0/{len(payouts)} pagados", inline=False
-        )
-        summary_embed.set_footer(text="Actualiza el estado de cada persona con /pago_estado.")
-        await interaction.followup.send(embed=summary_embed, ephemeral=True)
-        lines = [
-            f"🕓 **{names[item['discord_user_id']]}** — {item['amount']:,} Silver · No pagado"
-            for item in payouts
-        ] or ["No hay miembros con Silver por repartir en este periodo."]
-        payout_chunks: list[str] = []
-        payout_chunk = ""
-        for line in lines:
-            candidate = f"{payout_chunk}\n{line}" if payout_chunk else line
-            if len(candidate) > 1800 and payout_chunk:
-                payout_chunks.append(payout_chunk)
-                payout_chunk = line
-            else:
-                payout_chunk = candidate
-        if payout_chunk:
-            payout_chunks.append(payout_chunk)
-        for index, chunk in enumerate(payout_chunks, start=1):
-            payout_embed = discord.Embed(
-                title=f"👥 Miembros por pagar · cuenta #{settlement.id}",
-                description=chunk,
-                color=discord.Color.gold(),
-            )
-            payout_embed.set_footer(
-                text=f"Listado {index}/{len(payout_chunks)} · Usa /pago_estado para actualizar."
-            )
-            await interaction.followup.send(embed=payout_embed, ephemeral=True)
 
     @app_commands.command(
         name="pago_lote",
@@ -1712,7 +1834,7 @@ class ActivityCog(commands.Cog):
             return
         await interaction.response.send_message(
             f"Cuenta #{liquidacion} cancelada. Puedes corregir el Silver o la asistencia "
-            "y crearla de nuevo con /pagar.",
+            "y volver a crearla desde /informe_semanal.",
             ephemeral=True,
         )
 
@@ -1825,8 +1947,13 @@ class ActivityCog(commands.Cog):
             if details is None:
                 continue
             payouts = details["payouts"]
+            user_ids = {item["discord_user_id"] for item in payouts}
+            for activity in details["activities"]:
+                user_ids.update(activity["attendee_ids"])
+                if activity["creator_user_id"] is not None:
+                    user_ids.add(activity["creator_user_id"])
             names = await self._display_member_names(
-                guild, {item["discord_user_id"] for item in payouts}
+                guild, user_ids
             )
             paid_count = details["paid_count"]
             total_count = details["total_count"]
@@ -1849,6 +1976,7 @@ class ActivityCog(commands.Cog):
             description = (
                 f"**Periodo UTC** · {settlement.start_at:%Y-%m-%d} — "
                 f"{(settlement.end_at - timedelta(minutes=1)):%Y-%m-%d}\n"
+                f"**Actividades incluidas** · {len(details['activities'])}\n"
                 f"**{paid_count}/{total_count} pagos completados**"
             )
             embed = discord.Embed(
@@ -1860,12 +1988,76 @@ class ActivityCog(commands.Cog):
                 name="Silver total", value=f"{settlement.gross_silver:,}", inline=True
             )
             embed.add_field(
-                name="Gremio", value=f"{settlement.guild_silver:,}", inline=True
+                name=f"Gremio · {settlement.guild_percent}%",
+                value=f"{settlement.guild_silver:,}",
+                inline=True,
             )
             embed.add_field(
                 name="Miembros", value=f"{settlement.distributed_silver:,}", inline=True
             )
             await interaction.followup.send(embed=embed, ephemeral=True)
+            activity_lines: list[str] = []
+            for item in details["activities"]:
+                creator_user_id = item["creator_user_id"]
+                creator_name = (
+                    names.get(creator_user_id, f"<@{creator_user_id}>")
+                    if creator_user_id is not None
+                    else "No disponible"
+                )
+                activity_lines.append(
+                    f"**#{item['id']} {item['title']}** · "
+                    f"{item['starts_at']:%Y-%m-%d} UTC · "
+                    f"Creador: {creator_name} · "
+                    f"Silver: {item['gross_silver']:,} · "
+                    f"Gremio: {item['guild_silver']:,} · "
+                    f"Para repartir: {item['distributed_silver']:,}"
+                )
+                attendee_names = [
+                    names[user_id] for user_id in item["attendee_ids"]
+                ]
+                if not attendee_names:
+                    activity_lines.append("Participantes: ninguno marcado como asistente.")
+                    continue
+                current = "Participantes: "
+                for attendee_name in attendee_names:
+                    candidate = (
+                        f"{current}, {attendee_name}"
+                        if current != "Participantes: "
+                        else f"{current}{attendee_name}"
+                    )
+                    if len(candidate) > 1600:
+                        activity_lines.append(current)
+                        current = f"Participantes (continuación): {attendee_name}"
+                    else:
+                        current = candidate
+                activity_lines.append(current)
+            if not activity_lines:
+                activity_lines.append("Esta cuenta no tiene actividades asociadas.")
+            activity_chunks: list[str] = []
+            activity_chunk = ""
+            for line in activity_lines:
+                candidate = (
+                    f"{activity_chunk}\n{line}" if activity_chunk else line
+                )
+                if len(candidate) > 3500 and activity_chunk:
+                    activity_chunks.append(activity_chunk)
+                    activity_chunk = line
+                else:
+                    activity_chunk = candidate
+            if activity_chunk:
+                activity_chunks.append(activity_chunk)
+            for index, chunk in enumerate(activity_chunks, start=1):
+                activity_embed = discord.Embed(
+                    title=f"📋 Actividades incluidas · cuenta #{settlement.id}",
+                    description=chunk,
+                    color=status_color,
+                )
+                activity_embed.set_footer(
+                    text=f"Listado {index}/{len(activity_chunks)}"
+                )
+                await interaction.followup.send(
+                    embed=activity_embed, ephemeral=True
+                )
             chunks: list[str] = []
             current = ""
             for line in payout_lines:
@@ -2085,15 +2277,15 @@ class ActivityCog(commands.Cog):
             guild.id, start_at, end_at
         )
         activities = preview["activities"]
-        if not activities:
+        protected_activities = preview["protected_activities"]
+        if not activities and not protected_activities:
             await interaction.followup.send(
-                "No hay actividades para eliminar. "
-                f"Protegidas por cuentas de pago abiertas/liquidadas: "
-                f"{preview['protected_count']}.",
+                "No hay actividades en el periodo para eliminar ni protegidas por "
+                "cuentas de pago.",
                 ephemeral=True,
             )
             return
-        activity_ids = [int(item["id"]) for item in activities]
+        activity_ids = [item["id"] for item in activities]
         titles = "\n".join(
             f"• #{item['id']} {item['title']}" for item in activities[:8]
         )
@@ -2113,20 +2305,52 @@ class ActivityCog(commands.Cog):
             f"Archivadas sin realizar {status_counts.get('cancelled', 0)} · "
             f"Archivadas {status_counts.get('archived', 0)}"
         )
-        await interaction.followup.send(
-            f"**Vista previa de limpieza** · {period}\n"
+        deletion_preview = (
             f"Se eliminarán **{len(activities)}** actividades de todos los estados "
             "y sus inscripciones, asistencia, resultados, Silver, botín y movimientos.\n"
-            f"Estados incluidos: {state_summary}.\n"
+            f"Estados incluidos: {state_summary}.\n\n{titles}\n\n"
+            "La auditoría permanecerá como registro de la eliminación. "
+            "Confirma para borrar permanentemente."
+            if activities
+            else "No hay actividades que se puedan eliminar; las que coinciden "
+            "están protegidas por cuentas de pago."
+        )
+        await interaction.followup.send(
+            f"**Vista previa de limpieza** · {period}\n{deletion_preview}\n\n"
             f"Se conservarán {preview['protected_count']} actividades vinculadas "
-            "a cuentas de pago abiertas o liquidadas.\n\n"
-            f"{titles}\n\nLa auditoría permanecerá como registro de la eliminación. "
-            "Confirma para borrar permanentemente.",
-            view=ActivityHistoryPurgeConfirmationView(
-                self, activity_ids, interaction.user.id
+            "a cuentas de pago abiertas o liquidadas. El detalle aparece a continuación.",
+            view=(
+                ActivityHistoryPurgeConfirmationView(
+                    self, activity_ids, interaction.user.id
+                )
+                if activity_ids
+                else None
             ),
             ephemeral=True,
         )
+        protected_lines = [
+            (
+                f"• Actividad **#{item['id']} {item['title']}** · "
+                f"cuenta **#{item['settlement_id']}** "
+                f"({'abierta' if item['settlement_status'] == 'open' else 'liquidada'}) · "
+                f"{item['unpaid_count']}/{item['payout_count']} pagos pendientes"
+            )
+            for item in protected_activities
+        ]
+        if protected_lines:
+            chunks: list[str] = []
+            current = "**Actividades protegidas por pagos:**"
+            for line in protected_lines:
+                candidate = f"{current}\n{line}"
+                if len(candidate) > 1800 and current:
+                    chunks.append(current)
+                    current = line
+                else:
+                    current = candidate
+            if current:
+                chunks.append(current)
+            for chunk in chunks:
+                await interaction.followup.send(chunk, ephemeral=True)
 
     @app_commands.command(
         name="actividad_estado",
@@ -2189,82 +2413,47 @@ class ActivityCog(commands.Cog):
             "\n".join(lines) or "No hay inscripciones activas.", ephemeral=True
         )
 
-    @app_commands.command(name="asistencia", description="Registra la asistencia de un participante.")
+    @app_commands.command(
+        name="asistencia",
+        description="Marca la asistencia de una persona inscrita en una actividad.",
+    )
     @app_commands.autocomplete(activity_id=_autocomplete_activity)
     @app_commands.guild_only()
-    @app_commands.choices(
-        status=[
-            app_commands.Choice(name="Asistió", value="present"),
-            app_commands.Choice(name="Ausente", value="absent"),
-            app_commands.Choice(name="Justificado", value="excused"),
-        ]
-    )
-    async def mark_attendance(
-        self,
-        interaction: discord.Interaction,
-        activity_id: int,
-        participante: discord.Member,
-        status: app_commands.Choice[str],
-        llegada: str | None = None,
-        salida: str | None = None,
-        notas: str = "",
-    ) -> None:
+    async def mark_attendance(self, interaction: discord.Interaction, activity_id: int) -> None:
         if not await self._deny_unless_authorized(
             interaction, "activity.attendance", activity_id
         ):
             return
         guild = _guild(interaction)
-        try:
-            arrived_at = _parse_datetime(llegada) if llegada else None
-            if status.value == "present" and arrived_at is None:
-                arrived_at = datetime.now(timezone.utc)
-            attendance = await self.service.mark_attendance(
-                guild_id=guild.id,
-                guild_name=guild.name,
-                actor_user_id=interaction.user.id,
-                activity_id=activity_id,
-                target_user_id=participante.id,
-                status=status.value,
-                arrived_at=arrived_at,
-                left_at=_parse_datetime(salida) if salida else None,
-                notes=notas,
+        activity = await self.service.get_activity(guild.id, activity_id)
+        if activity is None:
+            await interaction.response.send_message(
+                "No encontré esa actividad en este servidor.", ephemeral=True
             )
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
             return
-        await interaction.response.send_message(
-            f"Asistencia de {participante.mention} guardada: **{attendance.status}**.",
-            ephemeral=True,
-        )
-
-    @app_commands.command(
-        name="asistencia_lote",
-        description="Marca como presentes hasta 25 inscritos seleccionados.",
-    )
-    @app_commands.autocomplete(actividad=_autocomplete_activity)
-    @app_commands.guild_only()
-    async def mark_attendance_bulk(
-        self, interaction: discord.Interaction, actividad: int
-    ) -> None:
-        if not await self._deny_unless_authorized(
-            interaction, "activity.attendance", actividad
-        ):
-            return
-        guild = _guild(interaction)
-        entries = await self.service.list_enrollments(guild.id, actividad)
-        confirmed_count = sum(
-            1 for enrollment, _ in entries if enrollment.status == "confirmed"
-        )
-        if confirmed_count == 0:
+        entries = await self.service.list_enrollments(guild.id, activity_id)
+        participant_ids = [
+            user_id
+            for enrollment, user_id in entries
+            if enrollment.status == "confirmed"
+        ]
+        if not participant_ids:
             await interaction.response.send_message(
                 "La actividad no tiene inscritos confirmados.", ephemeral=True
             )
             return
-        await interaction.response.send_message(
-            f"Selecciona hasta 25 inscritos confirmados de la actividad #{actividad}. "
-            "Solo ellos quedarán marcados como **Asistió**; los demás no cambian. "
-            "Puedes repetir la acción para otro grupo.",
-            view=AttendanceBulkView(self, actividad, interaction.user.id),
+        await interaction.response.defer(ephemeral=True)
+        names = await self._display_member_names(guild, set(participant_ids))
+        participants = [
+            (user_id, names[user_id]) for user_id in participant_ids
+        ]
+        await interaction.followup.send(
+            f"Actividad **#{activity_id}** · selecciona hasta 25 inscritos "
+            "confirmados con el mismo estado. Se mostrarán solo las personas "
+            "registradas en esta actividad.",
+            view=AttendanceView(
+                self, activity_id, interaction.user.id, participants
+            ),
             ephemeral=True,
         )
 
@@ -2305,39 +2494,6 @@ class ActivityCog(commands.Cog):
             return
         await interaction.response.send_message(
             f"Resultado de la actividad #{activity_id} registrado (#{result.id}).",
-            ephemeral=True,
-        )
-
-    @app_commands.command(
-        name="actividad_silver",
-        description="Registra o corrige el Silver total obtenido en una actividad finalizada.",
-    )
-    @app_commands.autocomplete(actividad=_autocomplete_activity)
-    @app_commands.guild_only()
-    async def record_activity_silver(
-        self,
-        interaction: discord.Interaction,
-        actividad: int,
-        importe: app_commands.Range[int, 1, 2_000_000_000],
-    ) -> None:
-        if not await self._deny_unless_authorized(
-            interaction, "activity.economy", actividad
-        ):
-            return
-        guild = _guild(interaction)
-        try:
-            await self.service.record_activity_silver(
-                guild_id=guild.id,
-                guild_name=guild.name,
-                actor_user_id=interaction.user.id,
-                activity_id=actividad,
-                amount=importe,
-            )
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
-            return
-        await interaction.response.send_message(
-            f"Silver total de la actividad #{actividad} guardado: **{importe:,}**.",
             ephemeral=True,
         )
 

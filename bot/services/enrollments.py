@@ -460,7 +460,7 @@ class EnrollmentOperations(ServiceBase):
             )
             return attendance
 
-    async def mark_attendance_present_bulk(
+    async def mark_attendance_bulk(
         self,
         *,
         guild_id: int,
@@ -468,11 +468,20 @@ class EnrollmentOperations(ServiceBase):
         actor_user_id: int,
         activity_id: int,
         target_user_ids: list[int],
+        status: str,
+        arrived_at: datetime | None = None,
+        left_at: datetime | None = None,
+        notes: str = "",
     ) -> int:
+        if status not in ATTENDANCE_STATES:
+            raise ValueError(f"Estado inválido. Usa: {', '.join(ATTENDANCE_STATES)}.")
+        if arrived_at and left_at and left_at < arrived_at:
+            raise ValueError("La hora de salida no puede ser anterior a la llegada.")
         user_ids = list(dict.fromkeys(target_user_ids))
         if not user_ids:
             raise ValueError("Selecciona al menos un participante.")
-        now = datetime.now(timezone.utc)
+        if status == "present" and arrived_at is None:
+            arrived_at = datetime.now(timezone.utc)
         async with self.sessions() as session, session.begin():
             actor = await self._ensure_member(
                 session, guild_id, guild_name, actor_user_id
@@ -539,18 +548,20 @@ class EnrollmentOperations(ServiceBase):
                 if attendance is None:
                     attendance = Attendance(
                         enrollment_id=enrollment.id,
-                        status="present",
-                        arrived_at=now,
+                        status=status,
+                        arrived_at=arrived_at,
+                        left_at=left_at,
                         recorded_by_member_id=actor.id,
-                        notes="Marcado en bloque",
+                        notes=notes.strip(),
                     )
                     session.add(attendance)
                     await session.flush()
                 else:
-                    attendance.status = "present"
-                    if attendance.arrived_at is None:
-                        attendance.arrived_at = now
+                    attendance.status = status
+                    attendance.arrived_at = arrived_at
+                    attendance.left_at = left_at
                     attendance.recorded_by_member_id = actor.id
+                    attendance.notes = notes.strip()
                 await session.flush()
                 await self._audit(
                     session,
@@ -561,7 +572,7 @@ class EnrollmentOperations(ServiceBase):
                     entity_id=attendance.id,
                     before=before,
                     after=_snapshot(
-                        status="present",
+                        status=status,
                         arrived_at=attendance.arrived_at,
                         left_at=attendance.left_at,
                         notes=attendance.notes,

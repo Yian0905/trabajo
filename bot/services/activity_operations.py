@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
+from typing import TypedDict
 
-from sqlalchemy import String, cast, delete, func, or_, select, update
+from sqlalchemy import String, case, cast, delete, func, or_, select, update
 
 from bot.models import (
     Activity,
@@ -14,11 +15,37 @@ from bot.models import (
     GameRole,
     Attendance,
     ItemMovement,
+    SilverSettlementPayout,
     SilverSettlement,
     SilverSettlementActivity,
 )
 from bot.services.common import ServiceBase, _normalized_name, _snapshot
 from bot.services.constants import ACTIVITY_CATEGORIES, _TRANSITIONS
+
+
+class PurgeActivityPreviewItem(TypedDict):
+    id: int
+    title: str
+    starts_at: datetime
+    status: str
+    discord_channel_id: int | None
+    discord_message_id: int | None
+
+
+class ProtectedPurgeActivity(TypedDict):
+    id: int
+    title: str
+    settlement_id: int
+    settlement_status: str
+    unpaid_count: int
+    payout_count: int
+
+
+class ActivityPurgePreview(TypedDict):
+    activities: list[PurgeActivityPreviewItem]
+    protected_count: int
+    protected_activities: list[ProtectedPurgeActivity]
+    status_counts: dict[str, int]
 
 
 class ActivityOperations(ServiceBase):
@@ -220,7 +247,7 @@ class ActivityOperations(ServiceBase):
         guild_id: int,
         start_at: datetime | None,
         end_at: datetime | None,
-    ) -> dict[str, object]:
+    ) -> ActivityPurgePreview:
         async with self.sessions() as session:
             candidate_query = select(Activity).where(Activity.guild_id == guild_id)
             if start_at is not None:
@@ -251,6 +278,69 @@ class ActivityOperations(ServiceBase):
                     )
                 )
             eligible = [row for row in rows if row.id not in protected_ids]
+            protected_activities: list[ProtectedPurgeActivity] = []
+            if protected_ids:
+                protected_rows = await session.execute(
+                    select(
+                        Activity.id,
+                        Activity.title,
+                        SilverSettlement.id,
+                        SilverSettlement.status,
+                        func.count(SilverSettlementPayout.id),
+                        func.coalesce(
+                            func.sum(
+                                case(
+                                    (SilverSettlementPayout.status == "unpaid", 1),
+                                    else_=0,
+                                )
+                            ),
+                            0,
+                        ),
+                    )
+                    .join(
+                        SilverSettlementActivity,
+                        SilverSettlementActivity.activity_id == Activity.id,
+                    )
+                    .join(
+                        SilverSettlement,
+                        SilverSettlement.id
+                        == SilverSettlementActivity.settlement_id,
+                    )
+                    .outerjoin(
+                        SilverSettlementPayout,
+                        SilverSettlementPayout.settlement_id == SilverSettlement.id,
+                    )
+                    .where(
+                        Activity.guild_id == guild_id,
+                        Activity.id.in_(protected_ids),
+                        SilverSettlement.status.in_(("open", "closed")),
+                    )
+                    .group_by(
+                        Activity.id,
+                        Activity.title,
+                        SilverSettlement.id,
+                        SilverSettlement.status,
+                    )
+                    .order_by(Activity.id, SilverSettlement.id)
+                )
+                for (
+                    activity_id,
+                    title,
+                    settlement_id,
+                    settlement_status,
+                    payout_count,
+                    unpaid_count,
+                ) in protected_rows:
+                    protected_activities.append(
+                        {
+                            "id": activity_id,
+                            "title": title,
+                            "settlement_id": settlement_id,
+                            "settlement_status": settlement_status,
+                            "unpaid_count": unpaid_count,
+                            "payout_count": payout_count,
+                        }
+                    )
             status_counts: dict[str, int] = {}
             for row in eligible:
                 status_counts[row.status] = status_counts.get(row.status, 0) + 1
@@ -267,6 +357,7 @@ class ActivityOperations(ServiceBase):
                     for row in eligible
                 ],
                 "protected_count": len(protected_ids),
+                "protected_activities": protected_activities,
                 "status_counts": status_counts,
             }
 
