@@ -351,8 +351,6 @@ class PaymentsPanelView(discord.ui.View):
         super().__init__(timeout=600)
         self.cog = cog
         self.owner_user_id = owner_user_id
-        self.has_unpaid_payouts = has_unpaid_payouts
-        self.settlements = {str(item.id): item for item in settlements}
         self.settlement_id = settlements[0].id
         self.tab = "summary"
         self.page = 0
