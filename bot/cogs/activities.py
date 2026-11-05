@@ -514,7 +514,7 @@ class PaymentsPanelView(discord.ui.View):
             details["settlement"].status != "open"
             or not any(item["status"] == "unpaid" for item in details["payouts"])
         )
-        await interaction.edit_original_response(
+        await interaction.response.edit_message(
             content=None, embed=embed, view=self
         )
 
